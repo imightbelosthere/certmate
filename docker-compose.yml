@@ -29,6 +29,7 @@ services:
       #- API_BEARER_TOKEN_FILE=${API_BEARER_TOKEN_FILE:-}  # Alternative: path to a file containing the bearer token
       - BEHIND_PROXY=${BEHIND_PROXY:-false}  # Set true when CertMate runs behind nginx or another trusted reverse proxy
       - PORT=${PORT:-8000}                      # Internal listen port; also update ports: mapping if changed
+      - HEALTH_PORT=${HEALTH_PORT:-8001}        # /health apart from the request threads; the healthcheck below asks it
       - GUNICORN_TIMEOUT=${GUNICORN_TIMEOUT:-300}  # Worker timeout; increase for slow DNS providers
       - LETSENCRYPT_EMAIL=${LETSENCRYPT_EMAIL:-}    # Overrides the email set via the web UI when set
       # Without this, automatic backups are masked and CANNOT restore the
@@ -45,9 +46,12 @@ services:
       - CERTMATE_CLIENT_CA_ORGANIZATION=${CERTMATE_CLIENT_CA_ORGANIZATION:-}
       - CERTMATE_CLIENT_CA_ORGANIZATIONAL_UNIT=${CERTMATE_CLIENT_CA_ORGANIZATIONAL_UNIT:-}
       - CERTMATE_CLIENT_CA_COMMON_NAME=${CERTMATE_CLIENT_CA_COMMON_NAME:-}
-      # Optional: C and ST of client certificates issued without them.
+      - CERTMATE_CLIENT_CA_KEY_ALGORITHM=${CERTMATE_CLIENT_CA_KEY_ALGORITHM:-}
+      # Optional: C, ST, O and OU of client certificates issued without them.
       - CERTMATE_CLIENT_CERT_DEFAULT_COUNTRY=${CERTMATE_CLIENT_CERT_DEFAULT_COUNTRY:-}
       - CERTMATE_CLIENT_CERT_DEFAULT_STATE=${CERTMATE_CLIENT_CERT_DEFAULT_STATE:-}
+      - CERTMATE_CLIENT_CERT_DEFAULT_ORGANIZATION=${CERTMATE_CLIENT_CERT_DEFAULT_ORGANIZATION:-}
+      - CERTMATE_CLIENT_CERT_DEFAULT_ORGANIZATIONAL_UNIT=${CERTMATE_CLIENT_CERT_DEFAULT_ORGANIZATIONAL_UNIT:-}
     # Bind mounts, so these four directories keep the HOST's ownership and
     # shadow the permissions the image sets. Docker creates them root-owned if
     # they do not exist, and CertMate runs as a non-root user, so on a fresh
@@ -81,7 +85,7 @@ services:
         reservations:
           memory: 128M
     healthcheck:
-      test: ["CMD", "sh", "-c", "curl -f http://localhost:${PORT:-8000}/health"]
+      test: ["CMD", "sh", "-c", "curl -f http://localhost:${HEALTH_PORT:-8001}/health"]
       interval: 30s
       timeout: 10s
       retries: 3

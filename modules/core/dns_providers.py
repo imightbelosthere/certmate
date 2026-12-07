@@ -4,11 +4,120 @@ Handles DNS provider configuration, account management, and provider-specific op
 """
 
 import logging
+from functools import wraps
+from pathlib import Path
 
+from .constants import iter_cert_domain_dirs
+from .domain_entries import entry_domain
 from .secret_refs import SecretReferenceError, has_value, resolve
+from .structured_logging import scrub_log_value
 from .utils import _DNS_PROVIDER_CREDENTIALS
 
 logger = logging.getLogger(__name__)
+
+
+class DNSAccountTaken(Exception):
+    """A create named an account that already has its provider's credentials."""
+
+
+def taken_account_message(provider, account_id):
+    return (f"A {provider} account named '{account_id}' already exists. "
+            f"Edit it, or give the new account another name.")
+
+
+def refuses_a_taken_account(dns_manager_of):
+    """Decorator: a POST that creates an account under a name in use answers 409.
+
+    Creating an account under a name in use replaced that account's credentials
+    and said "created" (UX audit, 2026-11-17): the id is the name, lowercased,
+    and the create path assigned over whatever was there. Editing has its own
+    route. An account without credentials, such as the empty "default" a fresh
+    instance carries, can still be filled in by a create.
+
+    A decorator that returns the refusal, so it reads the same under Flask and
+    flask-restx (an abort raised inside the routes' try blocks was answered
+    500), and the routes' budgeted complexity does not grow. *dns_manager_of*
+    is a callable returning the DNSManager, read when the request comes.
+    """
+    def decorator(view):
+        @wraps(view)
+        def guarded(*args, **kwargs):
+            from flask import jsonify, make_response, request
+            if request.method == 'POST':
+                data = request.get_json(silent=True) or {}
+                account_id = data.get('name') or data.get('account_id')
+                provider = kwargs.get('provider') or data.get('provider')
+                if account_id and provider and dns_manager_of().account_with_credentials(provider, account_id):
+                    return make_response(jsonify({'error': taken_account_message(provider, account_id),
+                                                  'code': 'DNS_ACCOUNT_EXISTS'}), 409)
+            return view(*args, **kwargs)
+        return guarded
+    return decorator
+
+
+def certificates_using_dns_account(managers, provider, account_id):
+    """The domains whose certificates renew through *provider*'s account *account_id*.
+
+    What issuance records: ``dns_provider`` (or ``alias_dns_provider``) and
+    ``account_id``, which is empty when the provider's default was used, so a
+    certificate with no account recorded uses whichever account is the default.
+    """
+    service = managers.get('cert_service')
+    settings_manager = managers.get('settings')
+    if service is None or settings_manager is None:
+        return []
+    settings = settings_manager.load_settings()
+    default = (settings.get('default_accounts') or {}).get(provider) or 'default'
+    domains = {entry_domain(entry) for entry in settings.get('domains') or []}
+    cert_dir = getattr(managers.get('certificates'), 'cert_dir', None)
+    if cert_dir and Path(cert_dir).is_dir():
+        domains.update(path.name for path in iter_cert_domain_dirs(Path(cert_dir)))
+    using = []
+    for domain in sorted(d for d in domains if d):
+        metadata = service.read_metadata(domain) or {}
+        if provider not in (metadata.get('dns_provider'), metadata.get('alias_dns_provider')):
+            continue
+        if (metadata.get('account_id') or default) == account_id:
+            using.append(domain)
+    return using
+
+
+def _sole_owner(dns_manager, account_id):
+    owners = {a.get('provider') for a in dns_manager.list_accounts() if a.get('account_id') == account_id}
+    return owners.pop() if len(owners) == 1 else None
+
+
+def refuses_to_delete_an_account_in_use(managers_of):
+    """Decorator: deleting a DNS account that certificates renew through answers 409.
+
+    The account went with 200 and no warning, and the next renewal of those
+    certificates failed (UX audit, 2026-11-17). CA accounts already had this
+    guard. The refusal names the certificates, so the operator knows what to
+    move first. Returned rather than raised, for the same reasons as
+    refuses_a_taken_account. *managers_of* returns the managers dict.
+    """
+    def decorator(view):
+        @wraps(view)
+        def guarded(*args, **kwargs):
+            from flask import jsonify, make_response, request
+            if request.method == 'DELETE':
+                managers = managers_of()
+                account_id = kwargs.get('account_id')
+                provider = kwargs.get('provider') or _sole_owner(managers['dns'], account_id)
+                using = (certificates_using_dns_account(managers, provider, account_id)
+                         if provider and account_id else [])
+                if using:
+                    named = ', '.join(using[:5]) + (f' and {len(using) - 5} more' if len(using) > 5 else '')
+                    return make_response(jsonify({
+                        'error': (f"The {provider} account '{account_id}' is used by {len(using)} "
+                                  f"certificate(s): {named}. Move them to another account, or "
+                                  f"delete them, before deleting the account."),
+                        'code': 'DNS_ACCOUNT_IN_USE',
+                        'certificates': using,
+                    }), 409)
+            return view(*args, **kwargs)
+        return guarded
+    return decorator
 
 
 class DNSManager:
@@ -117,16 +226,8 @@ class DNSManager:
             provider, account_id=account_id, settings=settings)
         if config is None:
             return None, None
-        if provider == 'route53' and config.get('auth_mode') == 'iam_role':
-            # Old access keys/references can remain after switching to IAM.
-            # They are unused; resolving a removed secret would block the
-            # AWS credential chain before certbot ever runs.
-            unused = {'access_key_id', 'secret_access_key',
-                      'access_key_id_file', 'secret_access_key_file',
-                      'access_key_id_env', 'secret_access_key_env'}
-            config = {key: value for key, value in config.items() if key not in unused}
         try:
-            return resolve(config), used_account_id
+            return self.resolve_account_config(provider, config), used_account_id
         except SecretReferenceError as exc:
             # Named precisely, because the alternative is an issuance failure
             # at the DNS provider that blames the credential rather than the
@@ -142,6 +243,34 @@ class DNSManager:
                 provider, used_account_id, exc.field, exc.reference,
                 exc.reason)
             return None, None
+
+    @staticmethod
+    def resolve_account_config(provider, config):
+        """*config* as issuance uses it: every referenced secret read.
+
+        The one resolver for a DNS account: issuance reaches it through the
+        wrapper above, and the credential check (account_checks) calls it on
+        the account it checks, saved or about to be. Raises
+        SecretReferenceError for a reference that yields nothing.
+        """
+        if provider == 'route53' and config.get('auth_mode') == 'iam_role':
+            # Old access keys/references can remain after switching to IAM.
+            # They are unused; resolving a removed secret would block the
+            # AWS credential chain before certbot ever runs.
+            unused = {'access_key_id', 'secret_access_key',
+                      'access_key_id_file', 'secret_access_key_file',
+                      'access_key_id_env', 'secret_access_key_env'}
+            config = {key: value for key, value in config.items() if key not in unused}
+        return resolve(config)
+
+    def stored_account(self, provider, account_id):
+        """The account *account_id* of *provider* as it is saved, references
+        unresolved, or None when there is no such account."""
+        settings = self.settings_manager.migrate_dns_providers_to_multi_account(
+            self.settings_manager.load_settings())
+        accounts = (settings.get('dns_providers', {}).get(provider) or {}).get('accounts') or {}
+        account = accounts.get(account_id)
+        return account if isinstance(account, dict) else None
 
     def _locate_account_config(self, provider, account_id=None, settings=None):
         """Find the stored account configuration, exactly as written.
@@ -175,23 +304,34 @@ class DNSManager:
                 if not isinstance(accounts, dict):
                     return None, None
                 
+                # Only an account with its provider's credentials is handed
+                # out (#1469). A fresh instance's migrated settings hold an
+                # empty "default" account per provider, set as the default;
+                # resolved, its blank token went into certbot's credentials
+                # file and the failure came from the DNS provider.
                 # If account_id is specified, look for it directly
                 if account_id:
                     if account_id in accounts:
                         account_config = accounts[account_id]
-                        if isinstance(account_config, dict):
+                        if self._account_has_credentials(provider, account_config):
                             return account_config, account_id
+                        # Both come from the request: CR/LF stripped so they
+                        # cannot forge a log record (CodeQL py/log-injection).
+                        logger.warning("Account %s of provider %s has no credentials",
+                                       scrub_log_value(account_id), scrub_log_value(provider))
+                        return None, None
                     else:
                         logger.warning(f"Account '{account_id}' not found for provider '{provider}'")
                         return None, None
-                
-                # If no account_id specified, try to use default account
+
+                # If no account_id specified, try to use default account; a
+                # default with no credentials gives way to one that has them.
                 default_accounts = settings.get('default_accounts', {})
                 default_account_id = default_accounts.get(provider)
-                
+
                 if default_account_id and default_account_id in accounts:
                     account_config = accounts[default_account_id]
-                    if isinstance(account_config, dict):
+                    if self._account_has_credentials(provider, account_config):
                         return account_config, default_account_id
                 
                 # If we get here and no account_id was specified, try to use the first available account
@@ -349,14 +489,21 @@ class DNSManager:
         # Default to global setting
         return settings.get('dns_provider', 'cloudflare'), 30
 
-    def create_dns_account(self, provider, account_id, account_config, settings=None):
+    def create_dns_account(self, provider, account_id, account_config, settings=None,
+                           refuse_taken=False):
         """Create or update a DNS provider account.
 
         The ``settings`` parameter is accepted for backward compatibility
         but ignored — the read/modify/write happens under the settings
         manager's lock so two concurrent admins editing different
         accounts can no longer race and lose each other's changes.
+
+        ``refuse_taken``: a create, not an update. An account of that name
+        that already has credentials is left as it is, and DNSAccountTaken is
+        raised. Checked under the lock, so two creates of one name at once
+        cannot both write.
         """
+        taken = {'yes': False}
         try:
             def _mutate(settings):
                 # Migration mutates the settings dict in place.
@@ -370,6 +517,10 @@ class DNSManager:
                 provider_config = settings['dns_providers'][provider]
                 if 'accounts' not in provider_config:
                     provider_config['accounts'] = {}
+                existing = provider_config['accounts'].get(account_id)
+                if refuse_taken and existing is not None and self._account_has_credentials(provider, existing):
+                    taken['yes'] = True
+                    return
                 provider_config['accounts'][account_id] = account_config
 
                 # Claim the default slot for the first REAL account. The
@@ -396,17 +547,28 @@ class DNSManager:
             success = self.settings_manager.update(
                 _mutate, f"dns_account_create_{provider}_{account_id}"
             )
-            if success:
+            if success and not taken['yes']:
                 logger.info(f"Created/updated DNS account '{account_id}' for provider '{provider}'")
-            return success
-
         except Exception as e:
             logger.error(f"Error creating DNS account for {provider}: {e}")
             return False
+        if taken['yes']:
+            raise DNSAccountTaken(taken_account_message(provider, account_id))
+        return success
 
-    def add_account(self, account_id, provider, account_config, settings=None):
+    def add_account(self, account_id, provider, account_config, settings=None,
+                    refuse_taken=False):
         """Alias for create_dns_account with consistent naming"""
-        return self.create_dns_account(provider, account_id, account_config, settings)
+        return self.create_dns_account(provider, account_id, account_config, settings,
+                                       refuse_taken=refuse_taken)
+
+    def account_with_credentials(self, provider, account_id, settings=None):
+        """Does *provider* hold an account named *account_id* that has its credentials?"""
+        settings = self.settings_manager.migrate_dns_providers_to_multi_account(
+            settings or self.settings_manager.load_settings())
+        account = (settings.get('dns_providers', {}).get(provider, {})
+                   .get('accounts', {}).get(account_id))
+        return account is not None and self._account_has_credentials(provider, account)
 
     def delete_dns_account(self, provider, account_id, settings=None):
         """Delete a DNS provider account.
@@ -445,6 +607,8 @@ class DNSManager:
                 return False
             if saved:
                 logger.info(f"Deleted DNS account '{account_id}' for provider '{provider}'")
+                from .account_checks import forget_account
+                forget_account(self.settings_manager, 'dns', provider, account_id)
             return saved
 
         except Exception as e:

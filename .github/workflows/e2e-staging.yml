@@ -26,7 +26,7 @@ name: E2E (staging)
 #     tests/test_health_ready_e2e.py tests/test_cert_lifecycle.py \
 #     tests/test_async_issuance_e2e.py tests/test_ari_staging_e2e.py \
 #     tests/test_renewal_uses_todays_settings_e2e.py tests/test_ca_account_email_e2e.py \
-#     tests/test_acme_profiles_e2e.py
+#     tests/test_acme_profiles_e2e.py tests/test_a_certificate_named_apart_e2e.py
 #
 # To run it here on demand, dispatch this workflow with these repository secrets:
 #   CLOUDFLARE_API_TOKEN  - token with Zone:DNS:Edit on the test zone (required)
@@ -68,7 +68,7 @@ jobs:
         fi
 
     - name: Set up Python 3.12
-      uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97  # v7.0.0
+      uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
       with:
         python-version: '3.12'
 
@@ -76,15 +76,19 @@ jobs:
       uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
       with:
         path: ~/.cache/pip
-        key: ${{ runner.os }}-pip-${{ hashFiles('**/requirements*.txt') }}
+        key: ${{ runner.os }}-pip-${{ hashFiles('**/requirements*.txt', '**/requirements*.lock', '**/requirements*.constraints') }}
         restore-keys: |
           ${{ runner.os }}-pip-
 
-    - name: Install dependencies
+    - name: Install the locked set and the pinned tools
+      # This job runs on the self-hosted host with the Cloudflare token in its
+      # environment, so nothing it installs may be a release nobody reviewed:
+      # pip, the locked set and the test requirements, all with --require-hashes, then the two
+      # clients without their dependencies (the typecheck job's sequence in ci.yml).
       run: |
-        python -m pip install --upgrade pip
-        pip install -r requirements.txt
-        pip install -r requirements-test.txt
+        python -m pip install --require-hashes -r requirements-build.lock
+        pip install --require-hashes -r requirements.lock -r requirements-test.lock
+        pip install --no-deps --no-build-isolation -e ./clients/certmate-sdk -e ./clients/certmate-cli
 
     - name: Real-cert E2E against Let's Encrypt staging
       env:
@@ -106,4 +110,5 @@ jobs:
           tests/test_ari_staging_e2e.py \
           tests/test_renewal_uses_todays_settings_e2e.py \
           tests/test_ca_account_email_e2e.py \
-          tests/test_acme_profiles_e2e.py
+          tests/test_acme_profiles_e2e.py \
+          tests/test_a_certificate_named_apart_e2e.py

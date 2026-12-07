@@ -43,6 +43,12 @@ jobs:
     # a branch's own superseded runs.
     runs-on: ubuntu-latest
     strategy:
+      # The 3.14 leg "reports rather than gates" (it is not in
+      # .github/required-checks.yml), but with the default fail-fast a failure
+      # on 3.14 cancels the gating 3.12 leg, which IS required, so a 3.14-only
+      # red blocked merges and confounded the "green on every run" that #1080
+      # waits on. Let each leg run to its own conclusion.
+      fail-fast: false
       matrix:
         # 3.12 matches the production Dockerfile and is the gating leg. 3.14 is
         # back (#103): what kept it out was josepy 1.13.0 (certbot 2.10.0 → acme
@@ -59,7 +65,7 @@ jobs:
       uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
 
     - name: Set up Python ${{ matrix.python-version }}
-      uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97  # v5 (was v4)
+      uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v5 (was v4)
       with:
         python-version: ${{ matrix.python-version }}
 
@@ -125,8 +131,8 @@ jobs:
         flake8 . --count --exit-zero --max-line-length=127 --statistics
 
     - name: Security check with bandit
+      # bandit comes from requirements-lint.lock, with hashes, installed with flake8 above.
       run: |
-        pip install bandit==1.9.4
         bandit -r modules/ app.py --severity-level medium
 
     - name: Run tests with coverage
@@ -159,7 +165,16 @@ jobs:
         # another name) — but as a required check they would turn every PR red
         # on someone else's outage. They run on the weekly schedule below
         # instead, where a failure is news rather than a blocked merge.
-        pytest -v --tb=short --cov=modules --cov-report=xml --cov-report=html --cov-report=json:coverage.json --cov-fail-under=75 -m "not ui and not network"
+        #
+        # Two runs, one coverage measurement. Everything but the e2e tests
+        # runs on four workers (pytest-xdist; the runner has four vCPUs). The
+        # e2e tests run after it, serially: they share one container with a
+        # fixed name and port (tests/conftest.py), so a second worker would
+        # restart it under the first with another API token, and the first
+        # would get 401s. --cov-append adds the second run's data to the
+        # first's, so the floor and the reports below are for the whole suite.
+        pytest -n 4 --tb=short --cov=modules --cov-report= -m "not ui and not network and not e2e"
+        pytest -v --tb=short --cov=modules --cov-append --cov-report=xml --cov-report=html --cov-report=json:coverage.json --cov-fail-under=75 -m "e2e and not ui and not network"
 
     - name: Coverage floors for the HTTP layer
       if: matrix.python-version == '3.12'
@@ -263,6 +278,28 @@ jobs:
           docker cp scripts/check_providers.py "$cid":/app/scripts/check_providers.py
           if ! docker exec "$cid" python /app/scripts/check_providers.py "$req"; then
             echo "::error::$req built an image whose providers cannot all reach certbot"
+            docker rm -f "$cid" >/dev/null 2>&1 || true
+            exit 1
+          fi
+
+          # Hybrid post-quantum key exchange (X25519MLKEM768), which CertMate's outbound TLS
+          # offers because the image's OpenSSL does by default. Nothing else would notice a
+          # base-image bump that lost it. The script carries its own control: a server
+          # limited to a group the client does not offer must refuse, or it proves nothing.
+          docker cp scripts/check_hybrid_key_exchange.py "$cid":/app/scripts/check_hybrid_key_exchange.py
+          if ! docker exec "$cid" python /app/scripts/check_hybrid_key_exchange.py; then
+            echo "::error::$req built an image whose TLS client no longer offers hybrid post-quantum key exchange (X25519MLKEM768)"
+            docker rm -f "$cid" >/dev/null 2>&1 || true
+            exit 1
+          fi
+
+          # A client CA with an ML-DSA root (#1584) is useful only if the image's TLS stack
+          # verifies its chain. The runner's OpenSSL may predate ML-DSA, so the answer is
+          # measured here: CertMate's own code makes the CA and both leaves, and an mTLS
+          # handshake must succeed while two controls (each side trusting another CA) refuse.
+          docker cp scripts/check_ml_dsa_client_ca.py "$cid":/app/scripts/check_ml_dsa_client_ca.py
+          if ! docker exec "$cid" python /app/scripts/check_ml_dsa_client_ca.py; then
+            echo "::error::$req built an image in which an ML-DSA client CA chain does not verify in an mTLS handshake"
             docker rm -f "$cid" >/dev/null 2>&1 || true
             exit 1
           fi
@@ -460,7 +497,7 @@ jobs:
       uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
 
     - name: Set up Python
-      uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97  # v5
+      uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v5
       with:
         python-version: '3.12'
 
@@ -480,18 +517,20 @@ jobs:
       uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
 
     - name: Set up Python
-      uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97  # v5
+      uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v5
       with:
         python-version: '3.12'
 
     - name: Install the locked set and the pinned tools
-      # The image's own sequence: the tools and the lock with --require-hashes,
-      # then the test requirements constrained by the lock's pins without
-      # hashes (requirements.constraints), as the Dockerfile layers the extras.
+      # The image's own sequence: the tools and the lock with --require-hashes, with the test
+      # requirements from requirements-test.lock in the same hashed install (that lock is
+      # constrained by the main one, so a shared package is the version the image ships), then
+      # the two clients, which have no file to hash, without their dependencies and with the
+      # build backend from the lock.
       run: |
         python -m pip install --require-hashes -r requirements-build.lock
-        pip install --require-hashes -r requirements.lock
-        pip install -c requirements.constraints -r requirements-test.txt
+        pip install --require-hashes -r requirements.lock -r requirements-test.lock
+        pip install --no-deps --no-build-isolation -e ./clients/certmate-sdk -e ./clients/certmate-cli
 
     - name: mypy ratchet
       run: python scripts/check_mypy_budget.py
@@ -504,15 +543,15 @@ jobs:
       uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
 
     - name: Set up Python
-      uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97  # v5
+      uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v5
       with:
         python-version: '3.12'
 
     - name: Install dependencies
       run: |
         python -m pip install --require-hashes -r requirements-build.lock
-        pip install -r requirements.txt
-        pip install -r requirements-test.txt
+        pip install --require-hashes -r requirements.lock -r requirements-test.lock
+        pip install --no-deps --no-build-isolation -e ./clients/certmate-sdk -e ./clients/certmate-cli
 
     - name: Ask every CA whether its directory still exists
       run: pytest tests/test_ca_endpoints_are_live.py -v --tb=short -m network
@@ -535,7 +574,7 @@ jobs:
       uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
 
     - name: Set up Python
-      uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97  # v5
+      uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v5
       with:
         python-version: '3.12'
 
@@ -580,7 +619,7 @@ jobs:
       uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
 
     - name: Set up Python
-      uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97  # v5
+      uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v5
       with:
         python-version: '3.12'
 
@@ -612,14 +651,14 @@ jobs:
       uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
 
     - name: Set up Python
-      uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97  # v5
+      uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v5
       with:
         python-version: '3.12'
 
     - name: Install dependencies
       run: |
         python -m pip install --require-hashes -r requirements-build.lock
-        pip install -r requirements.txt
+        pip install --require-hashes -r requirements.lock
 
     # The wiki has no CI of its own, so it is fetched here. A clone failure
     # must fail the job rather than skip it: a check that reports success on a
@@ -629,6 +668,67 @@ jobs:
 
     - name: Every endpoint the wiki states is one the application serves
       run: python scripts/check_wiki_endpoints.py /tmp/wiki
+
+  # lego and acme.sh against CertMate's ACME server (#476), each in a container
+  # of its own: tests/interop/run.sh, which fails when any of what
+  # docs/acme-server.md says of them stops being true (the leaf chains to the
+  # root, each waits as described before renewing, each replaces a certificate
+  # an admin revoked on its next run, the CRL lists every revocation). It also
+  # writes how many /acme/ requests each step made.
+  #
+  # The clients are pinned by digest, so this measures the server against the
+  # same lego and acme.sh every time; moving a digest is how a new release of
+  # a client is measured. It runs weekly on main and on a pull request that
+  # touches what it checks (scripts/acme_paths_changed.py says which), and is
+  # not a merge gate: it pulls three images from Docker Hub, whose outage is
+  # not the pull request's. cert-manager needs a cluster and stays a manual
+  # run (tests/interop/cert-manager.sh).
+  acme-interop:
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+      with:
+        fetch-depth: 0
+
+    - name: Decide whether this run has anything to check
+      id: scope
+      env:
+        EVENT: ${{ github.event_name }}
+        BASE_SHA: ${{ github.event.pull_request.base.sha }}
+      run: |
+        if [ "$EVENT" != "pull_request" ]; then
+          echo "acme=true" >> "$GITHUB_OUTPUT"
+        else
+          python3 scripts/acme_paths_changed.py "$BASE_SHA" >> "$GITHUB_OUTPUT"
+        fi
+
+    - name: lego and acme.sh get, renew and revoke certificates
+      if: steps.scope.outputs.acme == 'true'
+      env:
+        INTEROP_WORK: ${{ runner.temp }}/interop
+      run: tests/interop/run.sh
+
+    # The same server with an ML-DSA-65 root (#1586): lego and acme.sh with their
+    # own keys, then RSA and ML-DSA-65 CSRs from lego and certbot (pq_csr).
+    - name: lego, acme.sh and certbot against an ML-DSA root
+      if: steps.scope.outputs.acme == 'true'
+      env:
+        INTEROP_WORK: ${{ runner.temp }}/interop-ml-dsa
+        ACME_CA_KEY_ALGORITHM: ml-dsa-65
+      run: tests/interop/run.sh lego acmesh pq_csr
+
+    - name: Keep the results
+      if: always() && steps.scope.outputs.acme == 'true'
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+      with:
+        name: acme-interop
+        path: |
+          ${{ runner.temp }}/interop/results.txt
+          ${{ runner.temp }}/interop-ml-dsa/results.txt
+        retention-days: 30
 
   # A red scheduled run is read by nobody: it notifies whoever last edited the
   # cron line, and the weekly run went red on four of its last six runs without
@@ -642,7 +742,7 @@ jobs:
   # script's in step, and fails when a scheduled-only job is in neither.
   report-scheduled:
     if: always() && github.event_name == 'schedule'
-    needs: [ca-endpoints, wiki, wiki-endpoints]
+    needs: [ca-endpoints, wiki, wiki-endpoints, acme-interop]
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -660,6 +760,7 @@ jobs:
         python3 scripts/report_scheduled_result.py ca-endpoints "${{ needs.ca-endpoints.result }}" --run-url "$RUN_URL"
         python3 scripts/report_scheduled_result.py wiki "${{ needs.wiki.result }}" --run-url "$RUN_URL"
         python3 scripts/report_scheduled_result.py wiki-endpoints "${{ needs.wiki-endpoints.result }}" --run-url "$RUN_URL"
+        python3 scripts/report_scheduled_result.py acme-interop "${{ needs.acme-interop.result }}" --run-url "$RUN_URL"
 
   # Storage backends against real servers rather than a faithful fake.
   #
@@ -682,23 +783,20 @@ jobs:
       uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
 
     - name: Set up Python
-      uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97  # v5
+      uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v5
       with:
         python-version: '3.12'
 
     - name: Install dependencies
       run: |
         python -m pip install --require-hashes -r requirements-build.lock
-        pip install -r requirements.txt
-        pip install -r requirements-test.txt
-        # hvac lives in the optional Vault set, not the core one. Installed
-        # from that file rather than by name so it carries the same constraint
-        # as a real Vault deployment; a bare `pip install hvac` would make this
-        # job the one place the version floats (Copilot, #559).
-        pip install -r requirements-vault-storage.txt
-        # The Infisical SDK, for the one test file that runs the backend against it
-        # (a compiled core: 2.3.5 is the last release with an x86_64 Linux wheel).
-        pip install -r requirements-infisical-storage.txt
+        # requirements-storage-live.lock: the test requirements, hvac from the optional Vault
+        # set (read from that file, so it carries the same constraint as a real Vault deployment,
+        # #559) and the Infisical SDK (a compiled core: 2.3.5 is the last release with an x86_64
+        # Linux wheel, so this lock is resolved for x86_64 only). Hashed, in one install with the
+        # main lock, which constrains it.
+        pip install --require-hashes -r requirements.lock -r requirements-storage-live.lock
+        pip install --no-deps --no-build-isolation -e ./clients/certmate-sdk -e ./clients/certmate-cli
 
     # Started here rather than under `services:` because a service container
     # cannot be given a command, and the readiness wait below wants to be
@@ -823,15 +921,15 @@ jobs:
       uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
 
     - name: Set up Python
-      uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97  # v5
+      uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v5
       with:
         python-version: '3.12'
 
     - name: Install dependencies
       run: |
         python -m pip install --require-hashes -r requirements-build.lock
-        pip install -r requirements.txt
-        pip install -r requirements-test.txt
+        pip install --require-hashes -r requirements.lock -r requirements-test.lock
+        pip install --no-deps --no-build-isolation -e ./clients/certmate-sdk -e ./clients/certmate-cli
 
     - name: Start acme-dns and the postgres it needs
       run: |

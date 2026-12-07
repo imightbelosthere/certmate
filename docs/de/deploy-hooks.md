@@ -1,6 +1,6 @@
 # Deploy Hooks
 
-<!-- CERTMATE-TRANSLATED-FROM 0d31dc7a82589489 -->
+<!-- CERTMATE-TRANSLATED-FROM c9188d009c7fdde1 -->
 
 Schließt [#117](https://github.com/fabriziosalmi/certmate/issues/117).
 
@@ -112,6 +112,7 @@ Jeder Aufruf setzt diese Variablen in der Prozessumgebung des Hooks:
 | Variable | Beispielwert |
 |---|---|
 | `CERTMATE_DOMAIN` | `api.example.com` |
+| `CERTMATE_HOST` | `api.example.com`, wo das Zertifikat bereitgestellt wird: die Adresse bei einem IP-Zertifikat, der Host aus den Metadaten bei einem Zertifikat mit eigenem Namen, sonst sein Name (`CERTMATE_DOMAIN` bleibt der Name; seit API-Vertrag 2.60) |
 | `CERTMATE_CERT_PATH` | `/app/certificates/api.example.com/cert.pem` |
 | `CERTMATE_KEY_PATH` | `/app/certificates/api.example.com/privkey.pem` — **nicht gesetzt** bei einem [CSR-only-Zertifikat](../csr-only-certificates.md), dessen Schlüssel auf dem Gerät bleibt |
 | `CERTMATE_FULLCHAIN_PATH` | `/app/certificates/api.example.com/fullchain.pem` |
@@ -132,7 +133,7 @@ Der Hook wird als Prozessbenutzer von CertMate ausgeführt (im Docker-Image: `ce
 
 Schließt [#632](https://github.com/fabriziosalmi/certmate/issues/632).
 
-Ein Zertifikat wird erneuert, wenn es fällig ist, und diesen Zeitpunkt hat niemand gewählt: Der Erneuerungslauf startet um 02:00 mit einer Stunde Jitter, und nur für die Zertifikate, die in dieser Nacht innerhalb des Schwellenwerts liegen. Der Hook lief dann sofort. Für einen Hook, der eine Datenbank neu startet oder einen Load Balancer neu lädt, ist das ein Ausfall zu einer unvorhersehbaren Stunde.
+Ein Zertifikat wird erneuert, wenn es fällig ist, und diesen Zeitpunkt hat niemand gewählt: Der Erneuerungslauf startet um 02:00 UTC mit einer Stunde Jitter, und nur für die Zertifikate, die in dieser Nacht innerhalb des Schwellenwerts liegen. Der Hook lief dann sofort. Für einen Hook, der eine Datenbank neu startet oder einen Load Balancer neu lädt, ist das ein Ausfall zu einer unvorhersehbaren Stunde.
 
 Ein `window` trennt beides. Das Zertifikat wird weiterhin erneuert, sobald es fällig ist — das richtet sich nach dem Ablauf und ist nicht verhandelbar —, aber das **Deployment** wird zurückgehalten, bis sich das Fenster das nächste Mal öffnet.
 
@@ -224,7 +225,7 @@ Löst jeden aktivierten globalen und domainspezifischen Hook (und jedes passende
 }
 ```
 
-Dies ist das, was die Schaltfläche **Deploy Hooks jetzt ausführen** (Play-Symbol, Abschnitt Deployment im Detailbereich des Zertifikats) aufruft.
+Dies ist das, was die Schaltfläche **Run deploy hooks** (Play-Symbol, Abschnitt Deployment im Detailbereich des Zertifikats, nur für Admins) aufruft. Solange Deploy Hooks ausgeschaltet sind, wird die Schaltfläche nicht angeboten, und ihr Tooltip sagt, wo man sie einschaltet. Schlägt ein Hook oder ein typisiertes Ziel fehl, nennt die Meldung das erste, das fehlgeschlagen ist, und die erste Zeile dessen, was es gemeldet hat: die stderr-Ausgabe eines Hooks oder den Grund eines Ziels; **Settings → Deploy → Recent Executions** enthält die vollständige Ausgabe. Ein Lauf, der nichts ausgeführt hat (Hooks aus, oder kein Hook und kein Ziel für das Zertifikat), wird nicht in Activity geschrieben.
 
 ---
 
@@ -541,6 +542,14 @@ und kein weiterer Platzhalter des Benachrichtigungs-Webhooks.
 }
 ```
 
+Das ist das Ziel, wie `settings.json` es speichert, nicht die Anfrage. Der Body
+der Anfrage ist `payload_template` mit ausgefüllten Platzhaltern. Für dieses Ziel,
+wie **Preview what would be sent** es mit dem Beispielzertifikat und -schlüssel darstellt:
+
+```json
+{"name": "shop.example.com", "cert": "-----BEGIN CERTIFICATE-----\nEXAMPLE-CERTIFICATE\n-----END CERTIFICATE-----\n", "key": "-----BEGIN PRIVATE KEY-----\nEXAMPLE-NOT-A-REAL-KEY\n-----END PRIVATE KEY-----\n"}
+```
+
 **In der UI.** Settings → Deploy → **Deploy Targets** listet jedes Ziel auf und
 bearbeitet die Webhook-Ziele: Name, Domains (Pflicht), Ereignisse, URL, Methode,
 Authentifizierung, Signier-Secret, wie der Server verifiziert wird, einen Schalter für private Netze,
@@ -571,6 +580,7 @@ Strings wird escaped eingefügt, sodass ein PEM (das Zeilenumbrüche enthält) d
 | `{{privkey_pkcs8}}` | der private Schlüssel als PKCS#8 (`BEGIN PRIVATE KEY`) |
 | `{{privkey_traditional}}` | der private Schlüssel als PKCS#1 für RSA (`BEGIN RSA PRIVATE KEY`) oder SEC1 für EC (`BEGIN EC PRIVATE KEY`). Ein Schlüsseltyp ohne eine solche Form, etwa Ed25519, wird mit einer Meldung abgelehnt, nicht stillschweigend ersetzt |
 | `{{event}}`, `{{domain}}`, `{{timestamp}}`, `{{certificate_sha256}}` | das Ereignis, der Name des Zertifikats, die Uhrzeit und der SHA-256 des Blattzertifikats |
+| `{{host}}` | wo das Zertifikat bereitgestellt wird, wie `CERTMATE_HOST` (seit API-Vertrag 2.60); seine Metadaten werden nur gelesen, wenn die Vorlage es nennt |
 
 Es gibt kein bloßes `privkey`: Die zwei Schreibweisen machen die Wahl sichtbar, und ein
 Tippfehler in einem Namen wird beim Speichern abgelehnt, statt stillschweigend nichts zu senden. Ein
@@ -642,7 +652,7 @@ unten; die drei Schritte sind das, was getan werden musste, nicht das, was allge
 
 ```json
 {"domain": "{{domain}}", "event": "{{event}}",
- "certificates": {"cert": "{{cert}}", "key": "{{privkey_pkcs8}}", "rsa_key": "{{privkey_traditional}}",
+ "certificates": {"cert": "{{cert}}", "key": "{{privkey_pkcs8}}", "traditional_key": "{{privkey_traditional}}",
                   "fullchain": "{{fullchain}}", "intermediate": "{{chain}}"}}
 ```
 

@@ -11,12 +11,13 @@ import threading
 from contextlib import contextmanager
 from pathlib import Path
 from datetime import datetime, timedelta, timezone
-from typing import Optional, Dict, Any
+from typing import Optional, Dict, Any, cast
 
 from cryptography import x509
 from cryptography.x509.oid import NameOID, ExtensionOID
 from cryptography.hazmat.primitives import hashes, serialization
-from cryptography.hazmat.primitives.asymmetric import rsa
+from cryptography.hazmat.primitives.asymmetric import ec, mldsa, rsa
+from cryptography.hazmat.primitives.asymmetric.types import CertificateIssuerPublicKeyTypes
 from cryptography.hazmat.backends import default_backend
 
 logger = logging.getLogger(__name__)
@@ -81,6 +82,67 @@ def _parse_revoked_at(revoked_at) -> datetime:
     return dt.astimezone(timezone.utc)
 
 
+# The ML-DSA parameter sets a CA can be created with (FIPS 204, RFC 9881), by
+# KEY_ALGORITHMS name (#1584).
+_ML_DSA_KEYS: dict[str, type[mldsa.MLDSA44PrivateKey] | type[mldsa.MLDSA65PrivateKey]
+                   | type[mldsa.MLDSA87PrivateKey]] = {
+    'ml-dsa-44': mldsa.MLDSA44PrivateKey,
+    'ml-dsa-65': mldsa.MLDSA65PrivateKey,
+    'ml-dsa-87': mldsa.MLDSA87PrivateKey,
+}
+
+
+def _ml_dsa_name(key):
+    """The KEY_ALGORITHMS name of an ML-DSA private or public key, None for any other key."""
+    for name, private_class in _ML_DSA_KEYS.items():
+        public_class = getattr(mldsa, private_class.__name__.replace('Private', 'Public'))
+        if isinstance(key, (private_class, public_class)):
+            return name
+    return None
+
+
+def _signature_hash(key):
+    """The hash a CA key signs with: SHA-384 for a P-384 key, to match its strength
+    (RFC 5480), SHA-256 for the other RSA and EC keys, which is what every CA here signed
+    with before, and None for ML-DSA, which signs the message itself and refuses a hash."""
+    if _ml_dsa_name(key):
+        return None
+    if isinstance(key, ec.EllipticCurvePrivateKey) and key.curve.name == 'secp384r1':
+        return hashes.SHA384()
+    return hashes.SHA256()
+
+
+def _key_algorithm_of(key):
+    """The KEY_ALGORITHMS name of a CA key, read off the key itself."""
+    if isinstance(key, ec.EllipticCurvePrivateKey):
+        return {'secp256r1': 'ecdsa-p256', 'secp384r1': 'ecdsa-p384'}.get(key.curve.name, key.curve.name)
+    if isinstance(key, rsa.RSAPrivateKey):
+        return f'rsa-{key.key_size}'
+    return _ml_dsa_name(key) or type(key).__name__
+
+
+def authority_key_identifier_for(ca_cert: x509.Certificate) -> x509.AuthorityKeyIdentifier:
+    """The Authority Key Identifier for anything *ca_cert* signs: leaves, CRLs,
+    and the renewal identifiers that are computed from a leaf's AKI.
+
+    Copied from the CA certificate's Subject Key Identifier when it has
+    one: relying parties find the CA of a certificate or a CRL by matching
+    this value against the SKI of the certificates they hold, and a CA made
+    elsewhere (an imported intermediate) may have computed its SKI by another
+    method than ours, so deriving it again from the key could name nothing
+    they know. Only a CA certificate without an SKI gets one derived from its
+    public key, the RFC 5280 4.2.1.2 method CertMate's own roots use, so for
+    those nothing changes (#1554, #1562)."""
+    try:
+        ski = ca_cert.extensions.get_extension_for_class(x509.SubjectKeyIdentifier)
+    except x509.ExtensionNotFound:
+        # A certificate's key may be of a type that cannot sign (X25519, say);
+        # this one signs, so it is an issuer key.
+        issuer_key = cast(CertificateIssuerPublicKeyTypes, ca_cert.public_key())
+        return x509.AuthorityKeyIdentifier.from_issuer_public_key(issuer_key)
+    return x509.AuthorityKeyIdentifier.from_issuer_subject_key_identifier(ski.value)
+
+
 class PrivateCAGenerator:
     """
     Generates and manages a self-signed Certificate Authority for CertMate.
@@ -99,6 +161,15 @@ class PrivateCAGenerator:
         'common_name': 'CertMate CA',
     }
 
+    # The keys a CA can be created with (#1421). RSA 4096 is what it always was, and stays
+    # the default; ECDSA lets a whole client-certificate chain use one algorithm (an ECDSA
+    # P-384 chain for WPA3-Enterprise 192-bit mode, for example). ML-DSA gives the CA a
+    # post-quantum signature (#1584), only when chosen: a relying party verifies it only
+    # with ML-DSA support (OpenSSL 3.5 or later). Read when the CA is created, like the
+    # subject, and never again.
+    DEFAULT_KEY_ALGORITHM = 'rsa-4096'
+    KEY_ALGORITHMS = ('rsa-4096', 'ecdsa-p256', 'ecdsa-p384', *_ML_DSA_KEYS)
+
     _SUBJECT_OIDS = (
         ('country', NameOID.COUNTRY_NAME),
         ('state', NameOID.STATE_OR_PROVINCE_NAME),
@@ -107,13 +178,20 @@ class PrivateCAGenerator:
         ('common_name', NameOID.COMMON_NAME),
     )
 
-    def __init__(self, ca_dir: Path, subject: Optional[Dict[str, str]] = None):
+    def __init__(self, ca_dir: Path, subject: Optional[Dict[str, str]] = None,
+                 key_algorithm: str | None = None):
         """
         Initialize Private CA Generator.
 
         Args:
             ca_dir: Directory to store CA private key and certificate
+            key_algorithm: one of KEY_ALGORITHMS, for a CA created from here on; None is
+                RSA 4096. Raises ValueError for anything else, before a key is written.
         """
+        if key_algorithm is not None and key_algorithm not in self.KEY_ALGORITHMS:
+            raise ValueError(f"key_algorithm must be one of {list(self.KEY_ALGORITHMS)}, "
+                             f"got {key_algorithm!r}")
+        self._key_algorithm = key_algorithm or self.DEFAULT_KEY_ALGORITHM
         self.ca_dir = Path(ca_dir)
         # Read when the CA is created and never again. initialize() returns
         # early when both files are present, so editing this later cannot
@@ -124,6 +202,8 @@ class PrivateCAGenerator:
         self.ca_cert_path = self.ca_dir / "ca.crt"
         self.ca_metadata_path = self.ca_dir / "ca_metadata.json"
         self.crl_path = self.ca_dir / "crl.pem"
+        # The last CRL Number used, kept beside the CA so it outlives a restart.
+        self.crl_number_path = self.ca_dir / "crl_number"
 
         self._ca_key = None
         self._ca_cert = None
@@ -145,19 +225,25 @@ class PrivateCAGenerator:
         # second instance for the same ca_dir in the same process, and a per-
         # instance lock would let those two race the same crl.pem. Sharing by
         # path makes the guarantee actually process-wide for a given CA.
+        #
+        # Reentrant because generate_crl takes it as well (#1545): the CRL
+        # Number is read, raised and stored there, and the ACME CA rebuilds its
+        # CRL (after a revocation, and hourly) without going through the
+        # callers above. Taking it inside generate_crl makes every rebuild of a
+        # CA's CRL hand out its own number, whichever path reaches it.
         self._crl_lock = self._crl_lock_for(self.ca_dir)
 
     # ca_dir (resolved, as str) -> the shared CRL lock for that CA.
-    _crl_locks: Dict[str, "threading.Lock"] = {}
+    _crl_locks: Dict[str, "threading.RLock"] = {}
     _crl_locks_mutex = threading.Lock()
 
     @classmethod
-    def _crl_lock_for(cls, ca_dir: Path) -> "threading.Lock":
+    def _crl_lock_for(cls, ca_dir: Path) -> "threading.RLock":
         key = str(Path(ca_dir).resolve())
         with cls._crl_locks_mutex:
             lock = cls._crl_locks.get(key)
             if lock is None:
-                lock = threading.Lock()
+                lock = threading.RLock()
                 cls._crl_locks[key] = lock
             return lock
 
@@ -269,7 +355,8 @@ class PrivateCAGenerator:
             logger.error(f"Error initializing CA: {e}")
             return False
 
-    def regenerate(self, subject: Optional[Dict[str, str]] = None) -> bool:
+    def regenerate(self, subject: Optional[Dict[str, str]] = None,
+                   key_algorithm: str | None = None) -> bool:
         """Back up the current CA and generate a new one.
 
         The only supported way to change the subject of a CA that already
@@ -284,6 +371,10 @@ class PrivateCAGenerator:
         """
         if subject is not None:
             self._subject = dict(subject)
+        if key_algorithm is not None:
+            if key_algorithm not in self.KEY_ALGORITHMS:
+                raise ValueError(f"key_algorithm must be one of {list(self.KEY_ALGORITHMS)}")
+            self._key_algorithm = key_algorithm
         return self.initialize(force=True)
 
     def _build_subject(self) -> x509.Name:
@@ -329,13 +420,21 @@ class PrivateCAGenerator:
             True if successful
         """
         try:
-            # Generate RSA private key (4096 bits for CA)
-            logger.debug("Generating RSA 4096 private key for CA")
-            private_key = rsa.generate_private_key(
-                public_exponent=65537,
-                key_size=4096,
-                backend=default_backend()
-            )
+            logger.debug("Generating the CA's %s private key", self._key_algorithm)
+            private_key: (rsa.RSAPrivateKey | ec.EllipticCurvePrivateKey
+                          | mldsa.MLDSA44PrivateKey | mldsa.MLDSA65PrivateKey
+                          | mldsa.MLDSA87PrivateKey)
+            if self._key_algorithm in _ML_DSA_KEYS:
+                private_key = _ML_DSA_KEYS[self._key_algorithm].generate()
+            elif self._key_algorithm == 'rsa-4096':
+                private_key = rsa.generate_private_key(
+                    public_exponent=65537,
+                    key_size=4096,
+                    backend=default_backend()
+                )
+            else:
+                private_key = ec.generate_private_key(
+                    ec.SECP384R1() if self._key_algorithm == 'ecdsa-p384' else ec.SECP256R1())
 
             # Create CA subject and issuer (same for self-signed)
             subject = issuer = self._build_subject()
@@ -383,7 +482,7 @@ class PrivateCAGenerator:
             # Self-sign the certificate
             ca_cert = cert_builder.sign(
                 private_key,
-                hashes.SHA256(),
+                _signature_hash(private_key),
                 backend=default_backend()
             )
 
@@ -395,7 +494,10 @@ class PrivateCAGenerator:
                 self.ca_key_path,
                 private_key.private_bytes(
                     encoding=serialization.Encoding.PEM,
-                    format=serialization.PrivateFormat.TraditionalOpenSSL,
+                    # An ML-DSA key has no traditional (PKCS#1-style) form, only PKCS#8.
+                    # RSA and EC keep the form they were always written in.
+                    format=(serialization.PrivateFormat.PKCS8 if _ml_dsa_name(private_key)
+                            else serialization.PrivateFormat.TraditionalOpenSSL),
                     encryption_algorithm=serialization.NoEncryption()
                 ),
                 0o600,
@@ -520,7 +622,9 @@ class PrivateCAGenerator:
                 "created_at": datetime.now(timezone.utc).isoformat(),
                 "expires_at": cert.not_valid_after_utc.isoformat(),
                 "serial_number": str(cert.serial_number),
-                "key_size": key.key_size,
+                # An ML-DSA key has no size in bits: its parameter set is in key_algorithm.
+                "key_size": getattr(key, 'key_size', None),
+                "key_algorithm": _key_algorithm_of(key),
                 # Read off the certificate, not retyped. These were hardcoded
                 # to CH / CertMate, which was true only while the subject was,
                 # and would have started lying the moment it became
@@ -677,7 +781,9 @@ class PrivateCAGenerator:
             # Create certificate from CSR
             cert_builder = x509.CertificateBuilder()
             cert_builder = cert_builder.subject_name(csr.subject)
-            cert_builder = cert_builder.issuer_name(self._ca_cert.issuer)
+            # The issuer of the certificate is the CA that signs it: its
+            # subject, as for the CRL below (#1537).
+            cert_builder = cert_builder.issuer_name(self._ca_cert.subject)
             cert_builder = cert_builder.public_key(csr.public_key())
             cert_builder = cert_builder.serial_number(x509.random_serial_number())
 
@@ -707,7 +813,9 @@ class PrivateCAGenerator:
                 x509.KeyUsage(
                     digital_signature=True,
                     content_commitment=False,
-                    key_encipherment=True,
+                    # An RSA operation only: an EC (or EdDSA, ML-DSA) leaf signs, and
+                    # keyEncipherment on it is wrong under RFC 5480 (#1421, roadmap T2.2).
+                    key_encipherment=isinstance(csr.public_key(), rsa.RSAPublicKey),
                     data_encipherment=False,
                     key_agreement=False,
                     key_cert_sign=False,
@@ -764,16 +872,17 @@ class PrivateCAGenerator:
                 critical=False
             )
 
-            # Add authority key identifier
+            # Add authority key identifier: the CA's own SKI, as the CRL carries
+            # it, so a leaf from a CA made elsewhere names a CA one holds (#1562).
             cert_builder = cert_builder.add_extension(
-                x509.AuthorityKeyIdentifier.from_issuer_public_key(self._ca_cert.public_key()),
+                authority_key_identifier_for(self._ca_cert),
                 critical=False
             )
 
             # Sign the certificate
             signed_cert = cert_builder.sign(
                 self._ca_key,
-                hashes.SHA256(),
+                _signature_hash(self._ca_key),
                 backend=default_backend()
             )
 
@@ -783,6 +892,56 @@ class PrivateCAGenerator:
         except Exception as e:
             logger.error(f"Error signing certificate: {e}")
             return None
+
+    # RFC 5280 5.2.3: a CRL Number is at most 20 octets, and DER encodes the
+    # integer signed, so the largest one that fits is 2**159 - 1.
+    _MAX_CRL_NUMBER = 2 ** 159 - 1
+
+    def _authority_key_identifier(self) -> x509.AuthorityKeyIdentifier:
+        """The Authority Key Identifier of this CA: see authority_key_identifier_for."""
+        ca_cert = self.get_ca_certificate()
+        if ca_cert is None:
+            raise ValueError("CA not loaded")
+        return authority_key_identifier_for(ca_cert)
+
+    def _read_crl_number_file(self) -> int:
+        """The last CRL Number stored beside the CA, or 0 when none is readable."""
+        try:
+            value = int(self.crl_number_path.read_text(encoding="ascii").strip())
+        except FileNotFoundError:
+            return 0
+        except (OSError, ValueError) as e:
+            logger.warning("Ignoring unreadable CRL number file %s: %s", self.crl_number_path, e)
+            return 0
+        return value if 0 <= value <= self._MAX_CRL_NUMBER else 0
+
+    def _read_published_crl_number(self) -> int:
+        """The CRL Number of the crl.pem on disk, or 0 when it has none.
+
+        Its signature is not checked: the number only keeps the next one from
+        going backwards, and a CRL written by an older CertMate has none."""
+        try:
+            crl = x509.load_pem_x509_crl(self.crl_path.read_bytes())
+            value = crl.extensions.get_extension_for_class(x509.CRLNumber).value.crl_number
+        except FileNotFoundError:
+            return 0
+        except (OSError, ValueError, x509.ExtensionNotFound):
+            return 0
+        return value if 0 <= value <= self._MAX_CRL_NUMBER else 0
+
+    def _next_crl_number(self) -> int:
+        """Allocate the number of the CRL about to be signed. Caller holds crl_lock.
+
+        One more than the larger of the stored counter and the published CRL's
+        number, so a lost or stale counter file (a restored backup, a CA
+        directory made by hand) cannot hand out a number a relying party has
+        already seen. Stored before the CRL is signed: a crash between the two
+        leaves a gap, which RFC 5280 allows, never a number used twice."""
+        number = max(self._read_crl_number_file(), self._read_published_crl_number()) + 1
+        if number > self._MAX_CRL_NUMBER:
+            raise ValueError("CRL Number would exceed the 20 octets RFC 5280 allows")
+        self._atomic_write_bytes(self.crl_number_path, f"{number}\n".encode("ascii"), 0o600)
+        return number
 
     def generate_crl(self, revoked_serials: list = None) -> Optional[bytes]:
         """
@@ -805,6 +964,12 @@ class PrivateCAGenerator:
         Returns:
             CRL as PEM bytes or None if error
         """
+        # Held around the number's allocation and the write of crl.pem, so two
+        # rebuilds of one CA cannot take the same number or publish out of order.
+        with self._crl_lock:
+            return self._generate_crl_locked(revoked_serials)
+
+    def _generate_crl_locked(self, revoked_serials: list | None) -> bytes | None:
         try:
             if not self.is_ca_loaded():
                 logger.error("CA not loaded")
@@ -812,9 +977,16 @@ class PrivateCAGenerator:
 
             # Build CRL
             crl_builder = x509.CertificateRevocationListBuilder()
-            crl_builder = crl_builder.issuer_name(self._ca_cert.issuer)
+            # The CA that signs the CRL is its issuer (RFC 5280, 5.1.2.3): its
+            # subject, which differs from its issuer once it is an intermediate.
+            crl_builder = crl_builder.issuer_name(self._ca_cert.subject)
             crl_builder = crl_builder.last_update(datetime.now(timezone.utc))
             crl_builder = crl_builder.next_update(datetime.now(timezone.utc) + timedelta(days=7))
+            # RFC 5280 5.2.1 and 5.2.3: a conforming CRL names the key that
+            # signed it and carries a number that only grows, both non-critical.
+            crl_builder = crl_builder.add_extension(self._authority_key_identifier(), critical=False)
+            crl_builder = crl_builder.add_extension(
+                x509.CRLNumber(self._next_crl_number()), critical=False)
 
             # Add revoked certificates, preserving each entry's persisted
             # revocation date and reason.
@@ -852,7 +1024,7 @@ class PrivateCAGenerator:
             # Sign CRL
             crl = crl_builder.sign(
                 private_key=self._ca_key,
-                algorithm=hashes.SHA256(),
+                algorithm=_signature_hash(self._ca_key),
                 backend=default_backend()
             )
 
@@ -921,6 +1093,32 @@ def client_ca_subject_from_environment() -> dict[str, str] | None:
     subject = dict(PrivateCAGenerator.DEFAULT_SUBJECT)
     subject.update(present)
     return subject
+
+
+def client_ca_key_algorithm_from_environment() -> str | None:
+    """CERTMATE_CLIENT_CA_KEY_ALGORITHM: the key a new client CA is created with (#1421).
+
+    Read like the CERTMATE_CLIENT_CA_* subject variables: only when a CA is created, on
+    first start or on a reset that names none, never to replace one that exists. Unset or
+    empty is None (RSA 4096). Anything else outside PrivateCAGenerator.KEY_ALGORITHMS
+    raises, naming the variable, so the instance stops before a key is written.
+    """
+    return checked_key_algorithm('CERTMATE_CLIENT_CA_KEY_ALGORITHM',
+                                 os.environ.get('CERTMATE_CLIENT_CA_KEY_ALGORITHM'))
+
+
+def checked_key_algorithm(variable: str, value: str | None) -> str | None:
+    """*value*, read from the environment *variable*, as a CA key: one of
+    PrivateCAGenerator.KEY_ALGORITHMS, None when unset or empty, and a ValueError naming
+    the variable for anything else. For the client CA's variable and the ACME server's
+    (CERTMATE_ACME_CA_KEY_ALGORITHM, #1586)."""
+    value = (value or '').strip()
+    if not value:
+        return None
+    if value not in PrivateCAGenerator.KEY_ALGORITHMS:
+        raise ValueError(f"{variable} must be one of "
+                         f"{list(PrivateCAGenerator.KEY_ALGORITHMS)}, got {value!r}")
+    return value
 
 
 def resolve_client_ca_subject(settings: dict[str, Any] | None) -> dict[str, str] | None:

@@ -1,6 +1,6 @@
 # DNS-Anbieter
 
-<!-- CERTMATE-TRANSLATED-FROM f2105fc570be338c -->
+<!-- CERTMATE-TRANSLATED-FROM 960405878ffa9ca6 -->
 
 CertMate unterstützt eine breite Palette von DNS-Anbietern für Let's Encrypt DNS-01-Challenges über individuelle certbot-Plugins. Die vollständige Liste befindet sich in der nachstehenden Tabelle.
 
@@ -14,7 +14,7 @@ CertMate unterstützt eine breite Palette von DNS-Anbietern für Let's Encrypt D
 | **AWS Route53** | `certbot-dns-route53` | Access Keys oder AWS-Anmeldekette / IAM-Rolle | Großer Cloud-Anbieter | **Stabil** |
 | **Azure DNS** | Eigener CertMate-Hook (`azure-mgmt-dns`) | Service Principal | Großer Cloud-Anbieter | **Stabil** |
 | **Google Cloud DNS** | `certbot-dns-google` | Service Account JSON | Großer Cloud-Anbieter | **Stabil** |
-| **PowerDNS** | `certbot-dns-powerdns` | API-URL, API-Schlüssel | Enterprise | **Separate Installation** |
+| **PowerDNS** | Eigener CertMate-Hook (PowerDNS-API) | API-URL, API-Schlüssel | Enterprise | **Stabil** |
 | **EfficientIP SOLIDserver** | eigenes REST-API-Skript | Host, API-Zugangsdaten | Enterprise | **Stabil** |
 | **DNS Made Easy** | `certbot-dns-dnsmadeeasy` | API-Schlüssel, Secret Key | Enterprise | **Stabil** |
 | **NS1** | `certbot-dns-nsone` | API-Schlüssel | Enterprise | **Stabil** |
@@ -48,12 +48,12 @@ Die letzte Spalte sagt, ob das Docker-Image den Anbieter so nutzen kann, wie es 
 | --- | --- |
 | **Stabil** | Das Plugin ist in `requirements.txt` fixiert und damit im Standard-Image. |
 | **Erweitertes Image** | Fixiert in `requirements-extended.txt`. Mit `--build-arg EXTRA_REQUIREMENTS=requirements-extended.txt` bauen. |
-| **Separate Installation** | In keinem Image. Ein abgeleitetes Image bauen, das es installiert (unten), wo angegeben in einer eigenen Umgebung. |
+| **Separate Installation** | In keinem Image. Ein abgeleitetes Image bauen, das es installiert (unten). |
 | **Nicht verfügbar** | Für den unterstützten Stack gibt es kein nutzbares Plugin. CertMate lässt sich dafür konfigurieren, aber die Ausstellung schlägt fehl. |
 
 `Namecheap` ist der nicht verfügbare: Die einzige Version von `certbot-dns-namecheap` auf PyPI ist 1.0.0, eine Alpha für Python 2.7-3.8, die mit certbot 2 auf Python 3.12 nicht funktioniert. Für Namecheap-Domains ACME-DNS oder das eigene Skript verwenden.
 
-`Scaleway` ist eine Alpha (0.0.7, die Python 2.7 als unterstützt angibt), und `PowerDNS` braucht `dns-lexicon<=3.5.6`, das mit dem Rest des erweiterten Sets kollidiert, daher seine eigene Umgebung.
+`Scaleway` ist eine Alpha (0.0.7, die Python 2.7 als unterstützt angibt).
 
 Das Image hat kein pip. Ein separat installiertes Plugin kommt daher in ein abgeleitetes Image, das pip nur für seinen eigenen Build zurückholt:
 
@@ -643,6 +643,14 @@ curl -X DELETE http://localhost:8000/api/dns/cloudflare/accounts/old-account \
 ### Abwärtskompatibilität
 
 Bestehende Einzelkonto-Konfigurationen werden bei der ersten Verwendung automatisch in das Multi-Konto-Format migriert. Kein Ausfall und keine manuelle Migration erforderlich.
+
+Dasselbe Laden erledigt außerdem drei Dinge einmalig, jeweils mit Protokolleintrag:
+
+- Ein leeres Konto `default`, das eine frühere Version für einen Anbieter ohne Zugangsdaten angelegt hat ("Migrated from single-account configuration"), wird entfernt.
+- Zugangsdaten, die neben den `accounts` eines Anbieters gespeichert sind (das einzelne Token-Feld der Einstellungsseite hat sie früher dort abgelegt), werden in das Konto `default` verschoben, wo die Ausstellung sie liest. Ein Konto `default`, das bereits eigene Zugangsdaten hat, wird nie überschrieben: die flachen Zugangsdaten bleiben dann, wo sie sind, und eine Warnung nennt den Anbieter.
+- Ein Konto `default`, das nur mit seinen Zugangsdaten geschrieben wurde (so macht es der Einrichtungsassistent), erhält den Namen `Default <Provider> Account` und wird zum Standardkonto des Anbieters, wenn dieser keines hat.
+
+Die DNS-Anbieter bleiben unter Einstellungen > DNS sichtbar, wenn HTTP-01 die Standard-Challenge ist: ein Zertifikat kann unabhängig vom Standard DNS-01 wählen, und ein Wildcard-Zertifikat muss es.
 
 ---
 

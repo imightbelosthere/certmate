@@ -18,6 +18,68 @@
             .replace(/'/g, '&#39;');
     };
 
+    // ── One status badge (#1511, P68) ────────────────────────────
+    // The state of a row on the server list, the client list and the
+    // inventory: a 20 px pill with an icon and a label, in the colour of
+    // the state. The client "Active" was a square chip, the shape of the
+    // "vpn" usage tag beside it, and the inventory pill another green with
+    // no icon. Square chips are for category tags (a usage, a source).
+    // Returns HTML: the label and the title are escaped here.
+    var STATUS_TONES = {
+        success: 'bg-green-500/10 text-success-fg ring-green-500/20',
+        warning: 'bg-yellow-500/10 text-warning-fg ring-yellow-500/20',
+        danger: 'bg-red-500/10 text-danger-fg ring-red-500/20',
+        info: 'bg-blue-500/10 text-info-fg ring-blue-500/20',
+        neutral: 'bg-surface-2 text-muted ring-border'
+    };
+    CM.statusBadge = function(tone, icon, label, title) {
+        var glyph = String(icon || 'fa-circle').replace(/[^a-z0-9 -]/g, '');
+        return '<span class="inline-flex items-center gap-1 h-5 px-2 rounded-full text-xs font-medium whitespace-nowrap ring-1 ring-inset ' +
+            (STATUS_TONES[tone] || STATUS_TONES.neutral) + '"' +
+            (title ? ' title="' + CM.escapeHtml(title) + '"' : '') + '>' +
+            '<i class="fas ' + glyph + '" aria-hidden="true"></i>' + CM.escapeHtml(label) + '</span>';
+    };
+
+    // What a CA account still lacks before it can issue, as keys of
+    // CA_ACCOUNT_NEEDS: [] when it can. The global contact email stands in
+    // for an account's own, as it does when CertMate issues.
+    CM.CA_ACCOUNT_NEEDS = {
+        acme_url: {noun: 'ACME directory URL', phrase: 'an ACME directory URL'},
+        eab: {noun: 'EAB credentials', phrase: 'EAB credentials'},
+        email: {noun: 'contact email', phrase: 'a contact email'}
+    };
+    // A field is given when it has a value or names where its value lives
+    // (`<field>_env`, `<field>_file`), as the server reads it
+    // (modules/core/secret_refs.py has_value). The reference is not resolved here.
+    CM.caAccountHas = function(account) {
+        account = account || {};
+        return Array.prototype.slice.call(arguments, 1).some(function (field) {
+            return Boolean(account[field] || account[field + '_env'] || account[field + '_file']);
+        });
+    };
+    CM.caAccountMissing = function(provider, account, settings) {
+        account = account || {};
+        var missing = [];
+        var acme = provider !== 'letsencrypt' && provider !== 'letsencrypt_staging';
+        // The directory URL is a gap only where the server has no pinned one
+        // (ca_manager.get_acme_server_url: private_ca and requires_acme_url).
+        // DigiCert's is pinned; an account may override it.
+        if (acme && (provider === 'private_ca' || provider === 'sectigo') &&
+                !account.acme_url) missing.push('acme_url');
+        if (acme && provider !== 'private_ca' && !(CM.caAccountHas(account, 'eab_kid', 'eab_key_id') &&
+                CM.caAccountHas(account, 'eab_hmac', 'eab_hmac_key'))) missing.push('eab');
+        if (!(account.email || (settings && settings.email))) missing.push('email');
+        return missing;
+    };
+    // The missing keys in one sentence part: 'noun' words for "No ...",
+    // 'phrase' words for "... needs ...", e.g. "an ACME directory URL, EAB
+    // credentials and a contact email".
+    CM.caAccountMissingText = function(missing, form, conjunction) {
+        var words = missing.map(function (key) { return CM.CA_ACCOUNT_NEEDS[key][form]; });
+        if (words.length < 2) return words.join('');
+        return words.slice(0, -1).join(', ') + ' ' + conjunction + ' ' + words[words.length - 1];
+    };
+
     CM.configuredCAProviders = function(settings, usableOnly) {
         var providers = (settings && settings.ca_providers) || {};
         var configured = Object.keys(providers).filter(function (id) {
@@ -25,16 +87,11 @@
             if (usableOnly) {
                 var accounts = config.accounts ? Object.values(config.accounts) : [config];
                 return accounts.some(function (account) {
-                    var email = account.email || (settings && settings.email);
-                    if (id === 'letsencrypt' || id === 'letsencrypt_staging') return Boolean(email);
-                    if (id === 'private_ca') return Boolean(account.acme_url && email);
-                    return Boolean((account.eab_kid || account.eab_key_id) &&
-                        (account.eab_hmac || account.eab_hmac_key) && email &&
-                        ((id !== 'digicert' && id !== 'sectigo') || account.acme_url));
+                    return CM.caAccountMissing(id, account, settings).length === 0;
                 });
             }
-            return Boolean(config.enabled || config.email || config.acme_url || config.eab_kid ||
-                config.eab_key_id || Object.keys(config.accounts || {}).length);
+            return Boolean(config.enabled || config.email || config.acme_url ||
+                CM.caAccountHas(config, 'eab_kid', 'eab_key_id') || Object.keys(config.accounts || {}).length);
         });
         var defaultCA = (settings && settings.default_ca) || 'letsencrypt';
         if (defaultCA === 'letsencrypt' && (!usableOnly || settings.email) && configured.indexOf(defaultCA) < 0) {
@@ -89,6 +146,25 @@
         document.body.appendChild(toastContainer);
         return toastContainer;
     }
+    // The live region is on the page before the first toast: one made at the
+    // moment of the first message is not yet watched by a screen reader, and
+    // that first message could go unannounced (P34).
+    if (document.readyState === 'loading') {
+        document.addEventListener('DOMContentLoaded', ensureToastContainer);
+    } else if (document.body) {
+        ensureToastContainer();
+    }
+
+    // How long a toast stays when the caller does not say: long enough to read
+    // it. 5 s (10 s with a Report button) was the same for "Saved" and for a
+    // 560-character renewal error (P34); now it is that or 4 s plus 60 ms a
+    // character, whichever is longer, up to a minute. A toast also waits while
+    // it is pointed at or focused, and has a button to close it.
+    function toastDuration(message, opts) {
+        var base = (opts && opts.errorContext) ? 10000 : 5000;
+        var reading = 4000 + 60 * String(message == null ? '' : message).length;
+        return Math.min(60000, Math.max(base, reading));
+    }
 
     var TOAST_ICONS = {
         success: 'fa-check-circle',
@@ -111,10 +187,14 @@
         // 5s default — still goes away on its own so a chatty page
         // doesn't grow a pile of toasts.
         if (duration === undefined || duration === null) {
-            duration = (options && options.errorContext) ? 10000 : 5000;
+            duration = toastDuration(message, options);
         }
         var container = ensureToastContainer();
         var opts = options || {};
+        // A toast with a key takes the place of the one before it with the
+        // same key: "Issuing certificate for ..." gives way to its result
+        // instead of standing next to it (P34).
+        if (opts.key) CM.dismissToast(opts.key);
 
         // Render the "Report this issue" button when (a) the caller
         // supplied an errorContext (so there's something to report),
@@ -136,19 +216,34 @@
         if (type === 'error') {
             toast.setAttribute('role', 'alert');
         }
+        if (opts.key) toast.setAttribute('data-toast-key', opts.key);
 
         var headerHtml =
             '<div class="flex items-start gap-3">' +
-                '<i class="fas ' + (TOAST_ICONS[type] || TOAST_ICONS.info) + ' text-lg mt-0.5 flex-shrink-0"></i>' +
+                '<i aria-hidden="true" class="fas ' + (TOAST_ICONS[type] || TOAST_ICONS.info) + ' text-lg mt-0.5 flex-shrink-0"></i>' +
                 '<div class="flex-1 text-sm font-medium">' + CM.escapeHtml(message) + '</div>' +
-                '<button class="flex-shrink-0 text-current opacity-50 hover:opacity-100" data-action="dismiss">' +
-                '<i class="fas fa-times"></i></button>' +
+                '<button type="button" class="flex-shrink-0 -m-1 inline-flex items-center justify-center min-w-6 min-h-6 rounded text-current opacity-50 hover:opacity-100" data-action="dismiss" aria-label="Dismiss notification">' +
+                '<i class="fas fa-times" aria-hidden="true"></i></button>' +
             '</div>';
+
+        // A link the message points to (options.link = {href, text}), e.g.
+        // the CRL after a revoke (P45). Same-origin only, decided by the URL
+        // the browser would follow ('/\\host' and '//host' leave the origin).
+        var link = null;
+        if (opts.link && typeof opts.link.href === 'string' && opts.link.href) {
+            try {
+                if (new URL(opts.link.href, window.location.href).origin === window.location.origin) link = opts.link;
+            } catch (e) { link = null; }
+        }
+        var linkRowHtml = link
+            ? '<div class="pl-7 text-xs"><a class="font-medium underline" href="' + CM.escapeHtml(link.href) + '">'
+                + CM.escapeHtml(link.text || link.href) + '</a></div>'
+            : '';
 
         var reportRowHtml = canReport
             ? '<div class="pl-7 flex justify-start">' +
                   '<button data-action="report" class="text-xs font-medium underline opacity-80 hover:opacity-100 disabled:opacity-40 disabled:no-underline disabled:cursor-wait">' +
-                      '<i class="fas fa-bug mr-1"></i>Report this issue' +
+                      '<i aria-hidden="true" class="fas fa-bug mr-1"></i>Report this issue' +
                   '</button>' +
               '</div>'
             : '';
@@ -157,7 +252,7 @@
             ? '<div class="toast-progress" style="--toast-duration:' + duration + 'ms"></div>'
             : '';
 
-        toast.innerHTML = headerHtml + reportRowHtml + progressHtml;
+        toast.innerHTML = headerHtml + linkRowHtml + reportRowHtml + progressHtml;
 
         container.appendChild(toast);
 
@@ -169,10 +264,10 @@
             var reportBtn = toast.querySelector('[data-action="report"]');
             reportBtn.addEventListener('click', function () {
                 reportBtn.disabled = true;
-                reportBtn.innerHTML = '<i class="fas fa-spinner fa-spin mr-1"></i>Preparing…';
+                reportBtn.innerHTML = '<i aria-hidden="true" class="fas fa-spinner fa-spin mr-1"></i>Preparing…';
                 CM.reportIssue(opts.errorContext)['finally'](function () {
                     reportBtn.disabled = false;
-                    reportBtn.innerHTML = '<i class="fas fa-bug mr-1"></i>Report this issue';
+                    reportBtn.innerHTML = '<i aria-hidden="true" class="fas fa-bug mr-1"></i>Report this issue';
                 });
             });
         }
@@ -183,15 +278,55 @@
             toast.classList.add('translate-x-0', 'opacity-100');
         });
 
-        // Auto dismiss
+        // Auto dismiss, held while the toast is pointed at or has focus. The
+        // progress bar holds with it.
         if (duration > 0) {
-            setTimeout(function() {
+            var bar = toast.querySelector('.toast-progress');
+            var remaining = duration;
+            var startedAt = 0;
+            var timer = null;
+            var hovered = false;
+            var focused = false;
+            var leave = function () {
+                timer = null;
                 toast.classList.add('translate-x-full', 'opacity-0');
                 setTimeout(function() { toast.remove(); }, 300);
-            }, duration);
+            };
+            var run = function () {
+                if (timer || hovered || focused) return;
+                startedAt = Date.now();
+                timer = setTimeout(leave, remaining);
+                if (bar) bar.style.animationPlayState = 'running';
+            };
+            var hold = function () {
+                if (!timer) return;
+                clearTimeout(timer);
+                timer = null;
+                // Back from a pause, there is time to move away and back again.
+                remaining = Math.max(1500, remaining - (Date.now() - startedAt));
+                if (bar) bar.style.animationPlayState = 'paused';
+            };
+            toast.addEventListener('mouseenter', function () { hold(); hovered = true; });
+            toast.addEventListener('mouseleave', function () { hovered = false; run(); });
+            toast.addEventListener('focusin', function () { hold(); focused = true; });
+            toast.addEventListener('focusout', function (e) {
+                if (e.relatedTarget && toast.contains(e.relatedTarget)) return;
+                focused = false;
+                run();
+            });
+            run();
         }
 
         return toast;
+    };
+
+    // Take away the toast(s) shown with this key, e.g. a progress toast whose
+    // work ended without a message of its own.
+    CM.dismissToast = function(key) {
+        if (!key || !toastContainer) return;
+        Array.prototype.forEach.call(toastContainer.querySelectorAll('[data-toast-key]'), function (el) {
+            if (el.getAttribute('data-toast-key') === key) el.remove();
+        });
     };
 
     // ── Current-user role (cross-page) ───────────────────────────
@@ -226,6 +361,9 @@
     function createOverlay() {
         var overlay = document.createElement('div');
         overlay.className = 'fixed inset-0 z-[10000] flex items-center justify-center p-4';
+        // Marker so other components (e.g. the dashboard's cert-detail Escape
+        // handler) can tell a CM dialog is on top and yield the Escape to it.
+        overlay.setAttribute('data-cm-overlay', '');
         overlay.innerHTML = '<div class="absolute inset-0 bg-black/50 backdrop-blur-sm"></div>';
         return overlay;
     }
@@ -244,7 +382,7 @@
         box.className = 'relative bg-surface rounded-xl shadow-2xl w-full max-w-md border border-border transform scale-95 opacity-0 transition-all duration-200';
         box.innerHTML =
             '<div class="px-6 py-4 border-b border-border">' +
-                '<h3 id="' + titleId + '" class="text-lg font-semibold text-foreground">' + CM.escapeHtml(title) + '</h3>' +
+                '<h2 id="' + titleId + '" class="text-lg font-semibold text-foreground">' + CM.escapeHtml(title) + '</h2>' +
             '</div>' +
             '<div class="px-6 py-4">' + bodyHtml + '</div>';
         return box;
@@ -291,10 +429,11 @@
         setTimeout(function() { overlay.remove(); }, 200);
     }
 
-    var BTN_BASE = 'px-4 py-2 rounded-lg text-sm font-medium transition-colors focus:outline-none focus:ring-2 focus:ring-offset-2 dark:focus:ring-offset-gray-800';
-    var BTN_CANCEL = BTN_BASE + ' bg-surface-2 text-label hover:bg-gray-200 dark:hover:bg-gray-600 focus:ring-gray-300';
-    var BTN_DANGER = BTN_BASE + ' bg-red-600 text-white hover:bg-red-700 focus:ring-red-500';
-    var BTN_PRIMARY = BTN_BASE + ' bg-blue-600 text-white hover:bg-blue-700 focus:ring-blue-500';
+    // The dialogs' buttons are the page's buttons (#1511, P42): the confirm
+    // was Tailwind blue-600 beside the brand blue of every other primary.
+    var BTN_CANCEL = 'btn btn-secondary';
+    var BTN_DANGER = 'btn btn-danger';
+    var BTN_PRIMARY = 'btn btn-primary';
 
     CM.confirm = function(message, title, options) {
         title = title || 'Confirm';
@@ -339,16 +478,22 @@
     };
 
     // ── Styled Prompt Dialog ─────────────────────────────────────
-    CM.prompt = function(message, title, defaultValue) {
+    // options (4th arg, optional): { inputType: 'text'|'password' }. The type
+    // is allow-listed so callers can never inject arbitrary input attributes.
+    CM.prompt = function(message, title, defaultValue, options) {
         title = title || 'Input';
         defaultValue = defaultValue || '';
+        options = options || {};
+        var inputType = options.inputType === 'password' ? 'password' : 'text';
+        var autocomplete = inputType === 'password' ? 'new-password' : 'off';
 
         return new Promise(function(resolve) {
             var overlay = createOverlay();
             var inputId = 'cm-prompt-' + Date.now();
             var bodyHtml =
                 '<label for="' + inputId + '" class="block text-muted text-sm mb-3">' + CM.escapeHtml(message) + '</label>' +
-                '<input id="' + inputId + '" type="text" value="' + CM.escapeHtml(defaultValue) + '" ' +
+                '<input id="' + inputId + '" type="' + inputType + '" value="' + CM.escapeHtml(defaultValue) + '" ' +
+                    'autocomplete="' + autocomplete + '" ' +
                     'class="w-full px-3 py-2 border text-foreground border-border rounded-lg bg-input text-sm focus:ring-2 focus:ring-blue-500 focus:border-blue-500 outline-none">' +
                 '<div class="flex justify-end gap-3 mt-6">' +
                     '<button data-action="cancel" class="' + BTN_CANCEL + '">Cancel</button>' +
@@ -418,6 +563,42 @@
         });
     };
 
+    // ── A refused field, by its label ────────────────────────────
+    // A refusal of a settings write carries `field`, the request field it is
+    // about (API contract 2.73). Given that and the fields a form holds, as
+    // { issuer_url: { label: 'Issuer URL', id: 'input-id' } }, the field is
+    // marked aria-invalid, outlined and focused until it is edited, and the
+    // message comes back led by the field's label, the server's text after it
+    // as it was sent (UX audit P61). With no field, or one the form does not
+    // hold, the message comes back as it was and nothing is marked: a field
+    // is never guessed from words in the text.
+    CM.markFieldError = function(message, field, fields) {
+        var text = String(message == null ? '' : message);
+        fields = fields || {};
+        Object.keys(fields).forEach(function(key) {
+            var el = document.getElementById(fields[key].id);
+            if (el) clearFieldError(el);
+        });
+        var known = field && Object.prototype.hasOwnProperty.call(fields, field) ? fields[field] : null;
+        if (!known) return text;
+        text = known.label + ': ' + text;
+        var el = document.getElementById(known.id);
+        if (el) {
+            el.setAttribute('aria-invalid', 'true');
+            el.classList.add('border-red-500');
+            el.addEventListener('input', function onInput(event) {
+                clearFieldError(event.target);
+                event.target.removeEventListener('input', onInput);
+            });
+            el.focus();
+        }
+        return text;
+    };
+    function clearFieldError(el) {
+        el.removeAttribute('aria-invalid');
+        el.classList.remove('border-red-500');
+    }
+
     // ── Debug Logger ─────────────────────────────────────────────
     CM.debug = {
         _container: null,
@@ -482,6 +663,15 @@
         return null;
     }
 
+    // True when any CM dialog (confirm/prompt/modal overlay) or a visible
+    // macro [data-modal-root] modal is on screen. Lets another component yield
+    // the Escape key to the dialog on top instead of both reacting to it. The
+    // overlay marker outlives the close animation (animateOut removes the node
+    // 200ms later), so this still reads true during the keydown that closed it.
+    CM.anyDialogOpen = function() {
+        return !!document.querySelector('[data-cm-overlay]') || !!visibleModal();
+    };
+
     function focusableIn(root) { return root.querySelectorAll(FOCUSABLE_SELECTOR); }
 
     function dismissModal(root) {
@@ -515,16 +705,74 @@
             dismissModal(root);
             return;
         }
-        if (e.key === 'Tab') {
-            var f = focusableIn(root);
-            if (f.length === 0) { e.preventDefault(); return; }
-            var first = f[0], last = f[f.length - 1];
-            if (e.shiftKey && document.activeElement === first) {
-                e.preventDefault(); last.focus();
-            } else if (!e.shiftKey && document.activeElement === last) {
-                e.preventDefault(); first.focus();
-            }
+        if (e.key === 'Tab') CM.trapTab(e, root);
+    });
+
+    // ── Keeping Tab inside an open dialog ────────────────────────
+    // An element marked [data-focus-trap] keeps Tab and Shift+Tab inside it
+    // while it is shown (not .hidden, not inert, on the page): the create
+    // drawer, the certificate detail and its Replace form, the client
+    // certificate dialog and the keyboard shortcuts overlay. They let Tab walk
+    // out to the page behind them (P14). Focus that is outside when Tab is
+    // pressed is brought in. The toasts are part of the cycle, after the
+    // dialog's own controls: a result shown in a toast while a dialog is open
+    // must be reachable too (P34).
+    function tabbableIn(root) {
+        return Array.prototype.filter.call(root.querySelectorAll(FOCUSABLE_SELECTOR), function (el) {
+            return el.getClientRects().length > 0 && !el.closest('[inert]') &&
+                getComputedStyle(el).visibility !== 'hidden';
+        });
+    }
+
+    CM.trapTab = function(e, root) {
+        if (e.key !== 'Tab' || !root) return;
+        var inside = tabbableIn(root);
+        var region = document.getElementById('cm-toasts');
+        var toasts = region ? tabbableIn(region) : [];
+        var active = document.activeElement;
+        if (!inside.length && !toasts.length) { e.preventDefault(); return; }
+        var cycle = inside.concat(toasts);
+        var at = toasts.indexOf(active);
+        if (at !== -1) {
+            // Among the toasts the order is ours; after the last one, back in.
+            e.preventDefault();
+            at += inside.length;
+            cycle[(at + (e.shiftKey ? -1 : 1) + cycle.length) % cycle.length].focus();
+            return;
         }
+        if (!root.contains(active)) {
+            e.preventDefault();
+            (e.shiftKey ? cycle[cycle.length - 1] : cycle[0]).focus();
+            return;
+        }
+        // Inside the dialog the browser moves focus, except at either end.
+        if (!e.shiftKey && active === inside[inside.length - 1]) {
+            e.preventDefault();
+            cycle[inside.length % cycle.length].focus();
+        } else if (e.shiftKey && active === inside[0]) {
+            e.preventDefault();
+            cycle[cycle.length - 1].focus();
+        }
+    };
+
+    function openFocusTraps() {
+        return Array.prototype.filter.call(document.querySelectorAll('[data-focus-trap]'), function (el) {
+            return !el.classList.contains('hidden') && !el.hasAttribute('inert') &&
+                !el.hasAttribute('data-closing') && el.getClientRects().length > 0;
+        });
+    }
+
+    document.addEventListener('keydown', function(e) {
+        if (e.key !== 'Tab' || e.defaultPrevented) return;
+        // A confirm or prompt, or a [data-modal-root] modal, keeps its own.
+        if (CM.anyDialogOpen()) return;
+        var traps = openFocusTraps();
+        if (!traps.length) return;
+        var root = traps[traps.length - 1];
+        for (var i = traps.length - 1; i >= 0; i--) {
+            if (traps[i].contains(document.activeElement)) { root = traps[i]; break; }
+        }
+        CM.trapTab(e, root);
     });
 
     // [data-modal-close] anywhere, or click on the root itself (backdrop).
@@ -674,7 +922,7 @@
         var originalText = buttonEl ? buttonEl.innerHTML : '';
         if (buttonEl) {
             buttonEl.disabled = true;
-            buttonEl.innerHTML = '<i class="fas fa-spinner fa-spin mr-1"></i>Copying…';
+            buttonEl.innerHTML = '<i aria-hidden="true" class="fas fa-spinner fa-spin mr-1"></i>Copying…';
         }
         return CM.api('GET', '/api/diagnostics/snapshot')
             .then(function(data) {
@@ -807,6 +1055,21 @@
     CM.formatTime = function (value) {
         return _formatted(value, { hour: '2-digit', minute: '2-digit', second: '2-digit',
                                    hour12: CLOCK.hour12 });
+    };
+
+    // A size in the unit that reads: 512 B, 1.9 KB, 51 KB, 3.5 MB. One decimal
+    // below 10 of a unit, none above. Rounding everything to tenths of a MB
+    // listed a 44 KB backup as "0 MB", which reads as an empty archive.
+    CM.formatBytes = function (bytes) {
+        var n = Number(bytes) || 0;
+        var units = ['B', 'KB', 'MB', 'GB', 'TB'];
+        var i = 0;
+        while (n >= 1024 && i < units.length - 1) {
+            n /= 1024;
+            i++;
+        }
+        var shown = (i === 0 || n >= 10) ? Math.round(n) : Math.round(n * 10) / 10;
+        return shown + ' ' + units[i];
     };
 
     // ── Actions ──────────────────────────────────────────────────

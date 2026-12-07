@@ -6,10 +6,12 @@ import threading
 import time
 import traceback
 from contextlib import contextmanager
+from datetime import UTC
 from pathlib import Path
 from typing import Optional
 from apscheduler.schedulers.background import BackgroundScheduler
 from apscheduler.jobstores.sqlalchemy import SQLAlchemyJobStore
+from apscheduler.triggers.cron import CronTrigger
 from flask import Flask, g, jsonify, request
 from flask_cors import CORS
 from flask_restx import Api, Namespace
@@ -26,15 +28,18 @@ from modules.core.http_errors import error_code_for_status
 from modules.core.metrics import metrics_collector
 from modules.core.shell import ShellExecutor
 from modules.core.notifier import Notifier
-from modules.core.events import EventBus
+from modules.core.events import EventBus, with_certificate_host
 from modules.core.digest import WeeklyDigest
+from modules.core.acme_ca import acme_ca_key_algorithm_from_environment
+from modules.core.acme_server import AcmeServer
 from modules.core.deployer import DeployManager
 from modules.core.ca_manager import CAManager
-from modules.core.private_ca import resolve_client_ca_subject
+from modules.core.private_ca import client_ca_key_algorithm_from_environment, resolve_client_ca_subject
 from modules.core.client_certificates import check_client_certificate_defaults
 from modules.api import create_api_models, create_api_resources
 from modules.api.client_certificates import create_client_certificate_resources
 from modules.web import register_web_routes
+from modules.web.acme_routes import register_acme_routes
 
 logger = get_certmate_logger('factory')
 request_logger = get_certmate_logger('request-watchdog')
@@ -84,6 +89,46 @@ def _format_thread_stack(thread_id: int) -> str:
     if frame is None:
         return ''
     return ''.join(traceback.format_stack(frame))
+
+
+def setup_health_port(app: Flask, container: AppContainer):
+    """Count requests, and serve /health on HEALTH_PORT apart from the request threads (#1463).
+
+    The count is always on, so /health on the request port can say when
+    requests stop moving. The second server starts only when HEALTH_PORT is
+    set, as the image, the compose files and the chart do: a bare-metal
+    install gets no port it did not ask for. A port that cannot be bound is
+    logged and the app runs without it, since /health on the request port
+    still answers.
+    """
+    from .core.request_progress import RequestProgress
+    progress = RequestProgress()
+    app.wsgi_app = progress.wrap(app.wsgi_app)  # type: ignore[method-assign]  # the WSGI middleware pattern Flask documents
+    container.managers['request_progress'] = progress
+
+    port = os.getenv('HEALTH_PORT', '').strip()
+    if not port:
+        return
+    try:
+        port_number = int(port)
+    except ValueError:
+        logger.error(f"HEALTH_PORT is not a port number: {port!r}; /health is served on the request port only")
+        return
+    # Every interface by default, as gunicorn binds: the kubelet probes the
+    # pod address, not the loopback. HEALTH_HOST narrows it.
+    host = os.getenv('HEALTH_HOST', '').strip() or '0.0.0.0'  # noqa: S104  # nosec B104
+    from .core.health_server import start_health_server
+    from .web.misc_routes import REASON_WITHHELD, health_report
+
+    def report():
+        return health_report(container.managers, app, lambda reason: REASON_WITHHELD if reason else reason)
+
+    try:
+        container.managers['health_server'] = start_health_server(report, host, port_number)
+    except OSError as e:
+        logger.error(f"Could not serve /health on {host}:{port_number}: {e}; it is served on the request port only")
+        return
+    logger.info(f"/health is also served on {host}:{port_number}, apart from the request threads")
 
 
 def setup_slow_request_logging(app: Flask, container: AppContainer):
@@ -661,9 +706,10 @@ def initialize_managers(container: AppContainer, app):
     dns_manager = DNSManager(settings_manager)
     auth_manager = AuthManager(settings_manager)
     auth_manager.set_hmac_key(app.secret_key)
-    # Diagnose a SECRET_KEY that changed under a restore: the stored bearer
-    # token hash is HMAC'd with SECRET_KEY, so a mismatch here means the
-    # operator's token will 401 with no other explanation. Read-only warning.
+    # Name the cause when the supplied API Bearer Token does not verify
+    # against the stored hash (a rotation, or a SECRET_KEY that changed under
+    # a restore: the hash is HMAC'd with SECRET_KEY). Read-only warning; the
+    # reconciliation below stores the supplied token and says whether it could.
     auth_manager.warn_if_bearer_token_hash_is_stale()
     # Let SettingsManager hash the legacy api_bearer_token on save using the
     # same HMAC scheme as scoped API keys.
@@ -684,9 +730,14 @@ def initialize_managers(container: AppContainer, app):
     # deliberate path is POST /api/client-certs/ca/reset. Without a setting,
     # the CERTMATE_CLIENT_CA_* variables name it, so a fresh container can be
     # born with its own subject instead of booting once as CertMate CA.
+    # Its key the same way: CERTMATE_CLIENT_CA_KEY_ALGORITHM, read only when it is created (#1421).
     private_ca = PrivateCAGenerator(
-        ca_dir, subject=resolve_client_ca_subject(settings_manager.load_settings()))
+        ca_dir, subject=resolve_client_ca_subject(settings_manager.load_settings()),
+        key_algorithm=client_ca_key_algorithm_from_environment())
     private_ca.initialize()
+    # The ACME server's root is made on its first issuance, with this key (#1586);
+    # read here so a wrong value stops the instance at boot, naming the variable.
+    acme_ca_key_algorithm = acme_ca_key_algorithm_from_environment()
 
     client_certs_dir = container.data_dir / "certs" / "client"
     # At boot, not at the first issuance: a default no certificate can carry
@@ -804,8 +855,15 @@ def initialize_managers(container: AppContainer, app):
     from .core.domain_registration import DomainRegistrationManager
     from .core.expiry_watch import ExpiryWatch
     cert_inventory = CertInventory(container.data_dir)
-    cert_discovery = CertDiscoveryManager(settings_manager, cert_inventory)
-    ct_monitor = CTMonitorManager(settings_manager, cert_inventory)
+    # Every event about a server certificate says where it is served (#854),
+    # in the one payload the stream, the notifications and the listeners share.
+    event_bus.set_enricher(with_certificate_host(certificate_manager.certificate_host))
+    cert_discovery = CertDiscoveryManager(
+        settings_manager, cert_inventory,
+        held_sources=certificate_manager.held_certificate_sources,
+        host_of=certificate_manager.certificate_host)
+    ct_monitor = CTMonitorManager(settings_manager, cert_inventory,
+                                  host_of=certificate_manager.certificate_host)
     # Registration expiry of every tracked domain (RDAP, WHOIS where a TLD has
     # no RDAP). Opt-in, like the rest of discovery.
     domain_registration = DomainRegistrationManager(
@@ -819,6 +877,14 @@ def initialize_managers(container: AppContainer, app):
     # once per threshold, through the same event bus every other alert uses.
     expiry_watch = ExpiryWatch(settings_manager, certificate_manager,
                                cert_inventory, event_bus)
+
+    # The inventory counts the certificates CertMate holds, read from disk:
+    # its `issued` source was never written, so it showed "Managed 0" unless
+    # discovery probed them (decided 2026-11-17). Every created or renewed
+    # certificate is recorded; the rest once at startup, below.
+    from .core.inventory_held import HeldCertificatesInInventory
+    held_in_inventory = HeldCertificatesInInventory(cert_inventory, certificate_manager)
+    event_bus.add_listener(held_in_inventory.on_event)
 
     # Opt-in, and off until it is. docs/ca-providers.md offers the private CA
     # for air-gapped systems, so an instance nobody asked to reach the
@@ -861,6 +927,10 @@ def initialize_managers(container: AppContainer, app):
         'domain_registration': domain_registration,
         'domain_health': domain_health,
         'expiry_watch': expiry_watch,
+        'inventory_held': held_in_inventory,
+        # The ACME server (#476). Off until acme_server.enabled; its routes
+        # answer 404 until then, and its database is created on first use.
+        'acme_server': AcmeServer(settings_manager, container.data_dir, ca_key_algorithm=acme_ca_key_algorithm),
     }
 
 
@@ -1140,26 +1210,32 @@ def setup_scheduler(container: AppContainer):
             'max_instances': 1,
         }
         scheduler = BackgroundScheduler(jobstores=jobstores, job_defaults=job_defaults)
-        scheduler.start()
 
         # Spread the renewal sweeps across a window instead of firing every
         # instance at exactly HH:00:00. Without this, every CertMate in the
         # world hits its ACME CA at the same wall-clock second, a synchronised
         # load spike the CA has to absorb; Let's Encrypt asks integrators to
         # renew at randomised times for precisely this reason. APScheduler's
-        # cron `jitter` adds a random +/- offset (seconds) to each fire, so the
-        # 02:00 certificate sweep lands anywhere in 01:00-03:00 and the 03:00
-        # client-certificate sweep in 02:00-04:00 — the same overnight window,
-        # de-synchronised. It composes with the misfire grace above.
-        renewal_jitter = 3600  # +/- 1 hour
+        # cron `jitter` adds a random offset of up to an hour (never a negative
+        # one) to each fire, so the 02:00 certificate sweep lands in
+        # 02:00-03:00 and the 03:00 client-certificate sweep in 03:00-04:00.
+        # It composes with the misfire grace above.
+        #
+        # In UTC (#1372). A jittered cron in a zone that repeats an hour when
+        # the clocks go back never leaves that hour: APScheduler 3.11.3 loses
+        # the fold when it adds the jitter (agronholm/apscheduler#1183). On
+        # 25 October 2026 that stopped an instance in Europe/Zagreb for good.
+        # UTC repeats and skips no hour. The jobs without jitter keep the
+        # instance's own zone.
+        renewal_jitter = 3600
         scheduler.add_job(
             func=_certificate_renewal_job,
-            trigger="cron", hour=2, minute=0, jitter=renewal_jitter,
+            trigger=CronTrigger(hour=2, minute=0, jitter=renewal_jitter, timezone=UTC),
             id='certificate_renewal_check', replace_existing=True
         )
         scheduler.add_job(
             func=_client_certificate_renewal_job,
-            trigger="cron", hour=3, minute=0, jitter=renewal_jitter,
+            trigger=CronTrigger(hour=3, minute=0, jitter=renewal_jitter, timezone=UTC),
             id='client_certificate_renewal_check', replace_existing=True
         )
         scheduler.add_job(
@@ -1216,6 +1292,12 @@ def setup_scheduler(container: AppContainer):
             trigger="cron", minute='*',
             id='deploy_window_drain', replace_existing=True
         )
+        # Started after every job is added (#1372): start() puts these in the
+        # store, replacing the stored ones, before its thread reads it. Started
+        # first, the thread read a job an earlier version had left stuck in a
+        # repeated hour and spun on it, holding the lock add_job waits for, so
+        # the application never came up, however often it was restarted.
+        scheduler.start()
         container.scheduler = scheduler
         container.managers['scheduler'] = scheduler
         from .core.utils import utc_now_iso
@@ -1811,8 +1893,14 @@ def setup_rate_limiting(app, container: AppContainer):
         path = flask_request.path
         if not path.startswith('/api/'):
             return None
-        # Only skip rate limiting for auth endpoints (login needs its own limiter)
-        if path.startswith('/api/auth/'):
+        # /api/auth/ is exempt from this limiter (login has its own, and the
+        # rest are reads the dashboard polls on every page, oidc/settings and
+        # oidc/config among them), EXCEPT the OIDC callback. The callback is the
+        # one auth endpoint an unauthenticated caller can make do real work (it
+        # calls out to the IdP) and the dashboard never polls it, so it is the
+        # one brought under the limiter, which it was not before: on a fresh
+        # instance it had no limit at all.
+        if path.startswith('/api/auth/') and path != '/api/auth/oidc/callback':
             return None
         # Admin can turn API rate limiting off entirely from settings (#319),
         # e.g. when a trusted automation fleet behind one IP would otherwise
@@ -1980,6 +2068,7 @@ def create_app(test_config=None):
     app.config['RESTX_VALIDATE'] = True
     setup_api(container, app)
     register_web_routes(app, container.managers)
+    register_acme_routes(app, container.managers)
     setup_csrf_protection(app)
     setup_error_handlers(app)
     setup_security_headers(app)
@@ -1989,12 +2078,18 @@ def create_app(test_config=None):
     # After the rate limit, so a flood of unauthenticated requests is still counted.
     setup_authorization_before_validation(app, container)
     setup_slow_request_logging(app, container)
+    setup_health_port(app, container)
 
     # Make the app instance available to background APScheduler jobs before
     # starting the scheduler so recovered misfired jobs can push an app context.
     _flask_app = app
     setup_scheduler(container)
     reconcile_served_copies(container)
+    # EAB keys certbot logged before #1461, masked once, off the startup path.
+    from .core.certbot_logs import mask_in_background
+    container.certbot_log_mask = mask_in_background(container.cert_dir, container.data_dir)
+    held = container.managers.get('inventory_held')
+    container.inventory_held_sync = held.record_all_in_background() if held else None
     check_issuance_readiness(container)
     warn_if_multiple_workers()
     _stop_background_work_at_exit(container)
@@ -2032,6 +2127,13 @@ def stop_background_work(container: AppContainer) -> dict:
     if container.shutdown_complete:
         return summary
     container.shutdown_complete = True
+
+    # The health port goes first: by here nothing it reports will stay true.
+    # Partial containers (most of the test suite) have no managers at all.
+    health_server = (container.managers or {}).get('health_server')
+    if health_server is not None:
+        health_server.shutdown()
+        health_server.server_close()
 
     if container.scheduler is not None:
         if not getattr(container.scheduler, 'running', True):

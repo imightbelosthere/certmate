@@ -15,6 +15,8 @@
     // Global variables - properly initialized
     var currentSettings = {};
     var configuredCAProviders = [];
+    // The server's last check of each CA account, by provider then account id.
+    var caAccountChecks = {};
     var editingCAProvider = '';
     var editingCAAccount = '';
     var dnsProviders = {};
@@ -48,22 +50,6 @@
         document.getElementById('settingsDebugOutput').innerHTML = '<div class="text-gray-500">Debug console cleared. All settings actions will be logged here...</div>';
     }
 
-    // =============================================
-    // Challenge type toggle
-    // =============================================
-
-    function toggleChallengeType() {
-        var selected = document.querySelector('input[name="challenge_type"]:checked');
-        var isHttp = selected && selected.value === 'http-01';
-        // Hide both the provider picker and the per-provider config panels.
-        // The config panels are siblings of the picker, so hiding the picker
-        // alone left a stale DNS panel visible under HTTP-01 (issue #226).
-        ['dns-provider-section', 'dns-config-section'].forEach(function (id) {
-            var el = document.getElementById(id);
-            if (el) el.style.display = isHttp ? 'none' : '';
-        });
-    }
-
     function toggleRoute53LegacyAuthMode() {
         var mode = document.getElementById('route53_auth_mode').value;
         document.querySelectorAll('.route53-legacy-key').forEach(function (field) {
@@ -89,36 +75,22 @@
     // API Token helper functions
     // =============================================
 
-    function toggleTokenVisibility() {
+    // The field, the eye icon and the button's name and pressed state say the same thing.
+    function setTokenVisible(shown) {
         var tokenField = document.getElementById('api_bearer_token');
         var toggleIcon = document.getElementById('tokenToggleIcon');
-        if (tokenField.type === 'password') {
-            tokenField.type = 'text';
-            toggleIcon.classList.remove('fa-eye');
-            toggleIcon.classList.add('fa-eye-slash');
-        } else {
-            tokenField.type = 'password';
-            toggleIcon.classList.remove('fa-eye-slash');
-            toggleIcon.classList.add('fa-eye');
+        var toggleBtn = document.getElementById('tokenToggleBtn');
+        tokenField.type = shown ? 'text' : 'password';
+        toggleIcon.classList.toggle('fa-eye', !shown);
+        toggleIcon.classList.toggle('fa-eye-slash', shown);
+        if (toggleBtn) {
+            toggleBtn.setAttribute('aria-pressed', shown ? 'true' : 'false');
+            toggleBtn.setAttribute('aria-label', shown ? 'Hide token' : 'Show token');
         }
     }
 
-    function generateRandomToken() {
-        var array = new Uint8Array(32);
-        crypto.getRandomValues(array);
-        return Array.from(array, function (byte) { return byte.toString(16).padStart(2, '0'); }).join('');
-    }
-
-    function generateToken() {
-        var tokenField = document.getElementById('api_bearer_token');
-        var newToken = generateRandomToken();
-        tokenField.value = newToken;
-        tokenField.type = 'text'; // Show the generated token
-        var toggleIcon = document.getElementById('tokenToggleIcon');
-        toggleIcon.classList.remove('fa-eye');
-        toggleIcon.classList.add('fa-eye-slash');
-        addDebugLog('Generated new API Bearer Token', 'info');
-        showMessage('New API token generated. Remember to save your settings!', 'success');
+    function toggleTokenVisibility() {
+        setTokenVisible(document.getElementById('api_bearer_token').type === 'password');
     }
 
     // =============================================
@@ -176,7 +148,10 @@
         section.classList.remove('hidden');
     }
 
-    function showDNSConfig(provider) {
+    // reveal: scroll the section into view, for a provider the user has just
+    // picked (UX audit P18). On a phone the tiles are two to a row, and the
+    // section opened two screens below the tile with nothing moving.
+    function showDNSConfig(provider, reveal) {
         renderPropagationField(provider);
         // Hide all DNS config sections
         document.querySelectorAll('.dns-config').forEach(function (config) {
@@ -187,6 +162,10 @@
         var configSection = document.getElementById(provider + '-config');
         if (configSection) {
             configSection.classList.remove('hidden');
+            if (reveal) {
+                var reduce = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+                configSection.scrollIntoView({ block: 'start', behavior: reduce ? 'auto' : 'smooth' });
+            }
             addDebugLog('Showing DNS config for ' + provider, 'info');
         } else {
             addDebugLog('No config section found for ' + provider, 'warn');
@@ -203,7 +182,7 @@
 
         if (saveBtn) {
             saveBtn.disabled = true;
-            saveBtn.innerHTML = '<i class="fas fa-spinner fa-spin mr-2"></i>Saving...';
+            saveBtn.innerHTML = '<i aria-hidden="true" class="fas fa-spinner fa-spin mr-2"></i>Saving...';
         }
 
         addDebugLog('Saving main settings...', 'info');
@@ -234,9 +213,6 @@
             var domainsRaw = formData.get('domains');
             var domainsValue = domainsRaw ? domainsRaw.split('\n').map(function (d) { return d.trim(); }).filter(function (d) { return d; }) : undefined;
 
-            var tokenRaw = formData.get('api_bearer_token');
-            var tokenValue = tokenRaw ? tokenRaw.trim() : undefined;
-
             // Default certificate-key shape selectors. RSA always carries
             // a key_size, ECDSA always a curve — the inactive branch is
             // omitted from the payload so save_settings doesn't trip the
@@ -244,6 +220,9 @@
             var defaultKeyType = formData.get('default_key_type') || 'rsa';
             var defaultKeySize = parseInt(formData.get('default_key_size'), 10);
             var defaultEllipticCurve = formData.get('default_elliptic_curve') || 'secp256r1';
+            // Client certificates' key (#1421): one list, "rsa:3072" or "ecdsa:secp384r1".
+            // Both fields are always sent; save_settings checks only the active one.
+            var clientShape = (formData.get('client_cert_key_shape') || 'rsa:2048').split(':');
 
             var settings = {
                 email: email.trim(),
@@ -252,13 +231,15 @@
                 renewal_threshold_days: parseInt(formData.get('renewal_threshold_days')) || 30,
                 dns_provider: formData.get('dns_provider'),
                 challenge_type: formData.get('challenge_type') || 'dns-01',
-                api_bearer_token: tokenValue,
                 cache_ttl: parseInt(formData.get('cache_ttl')) || 300,
                 certificate_storage: collectStorageBackendSettings(),
                 default_ca: defaultCA,
                 default_key_type: defaultKeyType,
                 default_key_size: defaultKeyType === 'rsa' ? (defaultKeySize || 2048) : 2048,
-                default_elliptic_curve: defaultEllipticCurve
+                default_elliptic_curve: defaultEllipticCurve,
+                client_cert_key_type: clientShape[0],
+                client_cert_key_size: clientShape[0] === 'rsa' ? parseInt(clientShape[1], 10) : 2048,
+                client_cert_elliptic_curve: clientShape[0] === 'ecdsa' ? clientShape[1] : 'secp256r1'
             };
 
             // The whole propagation map (#974): a provider left out would
@@ -273,7 +254,12 @@
             // empty would be treated the same way, but omitting it keeps the
             // payload clean.
             var pfxPasswordField = document.getElementById('pfx_password');
-            if (pfxPasswordField && pfxPasswordField.value) {
+            var pfxClear = document.getElementById('pfx_password_clear');
+            if (pfxClear && pfxClear.checked) {
+                // null, not '': a blank secret means "keep" on the server, so
+                // the password could never be removed (UX audit, 2026-11-17).
+                settings.pfx_password = null;
+            } else if (pfxPasswordField && pfxPasswordField.value) {
                 settings.pfx_password = pfxPasswordField.value;
             }
 
@@ -283,12 +269,11 @@
             // was a client-side block on a value the backend does not require.
             //
             // Blocking here made every unrelated change unsaveable — a DNS
-            // provider, a storage backend, a regenerated bearer token — for
+            // provider, a storage backend — for
             // anyone whose selected CA had no email yet, including right after
             // switching the default CA. See issue #491.
             //
-            // It is still enforced to finish initial setup, mirroring how the
-            // API bearer token check below is scoped to setup_completed. After
+            // It is still enforced to finish initial setup. After
             // that it degrades to a warning shown once the save succeeds:
             // create_certificate still raises "Domain and email are required"
             // if it is genuinely missing at issuance time.
@@ -312,24 +297,12 @@
                 throw new Error('DNS provider must be selected');
             }
 
-            // API Bearer Token is only required after initial setup when the
-            // backend has no hashed token already. Post-2.4.8 settings.json
-            // stores only api_bearer_token_hash (the plaintext is intentionally
-            // absent from GET /api/web/settings), so an empty form field on
-            // save means "keep the existing hash", not "no token configured".
-            if (!settings.api_bearer_token && currentSettings.setup_completed && !currentSettings.api_bearer_token_hash) {
-                throw new Error('API Bearer Token is required');
-            }
-
-            // Auto-generate token for initial setup if not provided
-            if (!settings.api_bearer_token && !currentSettings.setup_completed && !currentSettings.api_bearer_token_hash) {
-                settings.api_bearer_token = generateRandomToken();
-                var tokenField = document.getElementById('api_bearer_token');
-                if (tokenField) {
-                    tokenField.value = settings.api_bearer_token;
-                }
-                addDebugLog('Auto-generated API Bearer Token for initial setup', 'info');
-            }
+            // The API Bearer Token is never part of this save (UX audit P04).
+            // The endpoint refuses api_bearer_token: the token comes from
+            // API_BEARER_TOKEN (or API_BEARER_TOKEN_FILE) at startup. Sent,
+            // any value in the field answered 400 "Forbidden fields in
+            // payload", and the field kept it, so every later Save failed too.
+            // Left out, the stored token is kept as it is.
 
             // Add legacy DNS provider configurations from form fields
             var legacyConfig = {};
@@ -338,9 +311,9 @@
             var provider = settings.dns_provider;
             var legacyFields = getLegacyFieldsForProvider(provider);
 
-            var legacyRoute53 = document.getElementById('route53-legacy-config');
-            if (provider === 'route53' && legacyRoute53 && legacyRoute53.style.display === 'none') {
-                legacyFields = []; // Multi-account Route53 is edited in its own account modal.
+            var legacyContainer = document.getElementById(provider + '-legacy-config');
+            if (legacyContainer && legacyContainer.style.display === 'none') {
+                legacyFields = []; // A provider with accounts is edited in its account modal.
             }
             legacyFields.forEach(function (fieldName) {
                 var value = formData.get(fieldName);
@@ -351,22 +324,20 @@
                 }
             });
 
-            // Only include legacy config if we have some values and no multi-account data
-            if (Object.keys(legacyConfig).length > 0) {
-                if (!settings.dns_providers) settings.dns_providers = {};
-                if (!settings.dns_providers[provider]) settings.dns_providers[provider] = {};
-
-                // Check if we already have multi-account data
-                var hasMultiAccount = Object.values(settings.dns_providers[provider]).some(function (val) {
-                    return typeof val === 'object' && val.name;
+            // The single-account fields are the provider's "default" account.
+            // Issuance reads accounts only: written flat beside them, a token
+            // was saved, reported as saved, and never used (audit P05).
+            // Route53's mode, region and role ARN are filled in by the form
+            // itself, so on their own they would make an account with no
+            // credential. The IAM-role mode needs no keys and counts.
+            var accountSettings = ['auth_mode', 'region', 'assume_role_arn'];
+            var holdsCredential = legacyConfig.auth_mode === 'iam_role' ||
+                Object.keys(legacyConfig).some(function (key) {
+                    return legacyConfig[key] && accountSettings.indexOf(key) === -1;
                 });
-
-                var existingAccounts = ((currentSettings.dns_providers || {}).route53 || {}).accounts;
-                if (provider === 'route53' && existingAccounts && existingAccounts.default) {
-                    settings.dns_providers.route53 = {accounts: {default: legacyConfig}};
-                } else if (!hasMultiAccount) {
-                    Object.assign(settings.dns_providers[provider], legacyConfig);
-                }
+            if (holdsCredential) {
+                if (!settings.dns_providers) settings.dns_providers = {};
+                settings.dns_providers[provider] = {accounts: {default: legacyConfig}};
             }
 
             addDebugLog('Saving settings: ' + Object.keys(settings).join(', '), 'info');
@@ -421,7 +392,7 @@
                     isLoading = false;
                     if (saveBtn) {
                         saveBtn.disabled = false;
-                        saveBtn.innerHTML = '<i class="fas fa-save mr-2"></i>Save Settings';
+                        saveBtn.innerHTML = '<i aria-hidden="true" class="fas fa-save mr-2"></i>Save DNS, General and Storage';
                     }
                 });
         } catch (error) {
@@ -430,7 +401,7 @@
             isLoading = false;
             if (saveBtn) {
                 saveBtn.disabled = false;
-                saveBtn.innerHTML = '<i class="fas fa-save mr-2"></i>Save Settings';
+                saveBtn.innerHTML = '<i aria-hidden="true" class="fas fa-save mr-2"></i>Save DNS, General and Storage';
             }
         }
     }
@@ -651,18 +622,60 @@
                 });
             }
 
-            // Update provider status indicators
-            updateProviderStatusIndicators();
-
-            // Update account lists in DNS config sections
-            updateAccountLists();
-
-            addDebugLog('DNS provider configurations loaded', 'info');
-
         } catch (error) {
             addDebugLog('Failed to load DNS providers: ' + error.message, 'error');
             console.error('Error loading DNS providers:', error);
         }
+
+        // Whether an account can issue is the server's call (#1469): it checks
+        // the provider's own required fields, as issuance does. Counting the
+        // accounts here called every provider of a fresh instance "Configured":
+        // the first-run settings carry an empty "default" account for sixteen
+        // of them.
+        return fetch('/api/dns/accounts', { headers: API_HEADERS })
+            .then(function (response) {
+                if (!response.ok) throw new Error('HTTP ' + response.status);
+                return response.json();
+            })
+            .then(applyCredentialVerdict)
+            .catch(function (error) {
+                addDebugLog('Could not ask which DNS accounts have credentials: ' + error.message, 'error');
+                Object.keys(dnsProviders).forEach(function (provider) {
+                    dnsProviders[provider].configured = null;
+                    dnsProviders[provider].accounts.forEach(function (account) {
+                        account.lastCheck = { outcome: 'unknown' };
+                    });
+                });
+            })
+            .then(function () {
+                updateProviderStatusIndicators();
+                updateAccountLists();
+                addDebugLog('DNS provider configurations loaded', 'info');
+            });
+    }
+
+    // Each account gets `hasCredentials` from the server's list, and a provider
+    // is configured when one of its accounts has them.
+    function applyCredentialVerdict(list) {
+        var verdict = {};
+        var checks = {};
+        (Array.isArray(list) ? list : []).forEach(function (account) {
+            if (!account || !account.provider) return;
+            (verdict[account.provider] = verdict[account.provider] || {})[account.account_id] = account.configured === true;
+            (checks[account.provider] = checks[account.provider] || {})[account.account_id] = account.last_check || null;
+        });
+        Object.keys(dnsProviders).forEach(function (provider) {
+            var known = verdict[provider] || {};
+            dnsProviders[provider].accounts.forEach(function (account) {
+                account.hasCredentials = known[account.id] === true;
+                // The server's record of the last check (P39): only a check
+                // it ran can say "passed".
+                account.lastCheck = (checks[provider] || {})[account.id] || null;
+            });
+            dnsProviders[provider].configured = dnsProviders[provider].accounts.some(function (account) {
+                return account.hasCredentials;
+            });
+        });
     }
 
     // =============================================
@@ -689,22 +702,120 @@
                 var providerData = dnsProviders[provider];
                 if (providerData && providerData.configured) {
                     statusEl.textContent = 'Configured';
-                    statusEl.className = 'text-xs text-success-fg mt-1';
+                    // Not green (P39): "Configured" says the credentials are
+                    // there. Even a passed check proves only that they read
+                    // zones, and the tile has no room to say so; the account
+                    // card says it beside its green.
+                    statusEl.className = 'text-xs text-label mt-1 whitespace-nowrap';
 
+                    // The accounts that can issue, not every account on file.
                     if (accountsEl && countEl) {
-                        countEl.textContent = providerData.accounts.length;
-                        accountsEl.classList.remove('hidden');
+                        var usable = providerData.accounts.filter(function (account) {
+                            return account.hasCredentials;
+                        }).length;
+                        countEl.textContent = usable;
+                        // The word after the number is in the template; it read
+                        // "1 accounts" (UX audit, 2026-11-17).
+                        var noun = countEl.nextSibling;
+                        if (noun && noun.nodeType === Node.TEXT_NODE) {
+                            noun.textContent = usable === 1 ? ' account' : ' accounts';
+                        }
+                        accountsEl.classList.remove('invisible');
+                    }
+                } else if (providerData && providerData.configured === null) {
+                    // The server could not be asked: say so rather than guess.
+                    statusEl.textContent = 'Status unknown';
+                    statusEl.className = 'text-xs text-muted mt-1 whitespace-nowrap';
+                    if (accountsEl) {
+                        accountsEl.classList.add('invisible');
                     }
                 } else {
                     statusEl.textContent = 'Not configured';
-                    statusEl.className = 'text-xs text-muted mt-1';
+                    statusEl.className = 'text-xs text-muted mt-1 whitespace-nowrap';
 
+                    // `invisible`, not `hidden`: the line keeps its height (settings_dns.html).
                     if (accountsEl) {
-                        accountsEl.classList.add('hidden');
+                        accountsEl.classList.add('invisible');
                     }
                 }
             }
         });
+    }
+
+    // =============================================
+    // The last check of a CA or DNS account (P39)
+    // =============================================
+
+    // The server keeps the last check of each account; only a check it ran
+    // records "passed". An account is drawn green only from that record.
+    function lastCheckOutcome(check) {
+        return (check && check.outcome) || 'never';
+    }
+
+    function lastCheckText(check) {
+        var outcome = lastCheckOutcome(check);
+        var when = check && check.at ? ' ' + CertMate.formatDateTime(check.at) : '';
+        // A pass says what it proved, on the card (review F6).
+        if (outcome === 'passed') return 'Last check passed' + when + (check.reason ? ': ' + check.reason : '');
+        if (outcome === 'failed') return 'Last check failed' + when + (check.reason ? ': ' + check.reason : '');
+        // A CA's directory answered: that says nothing about the account (review F2).
+        if (outcome === 'reachable') return 'Directory answered' + when + (check.reason ? '. ' + check.reason + '.' : '.');
+        if (outcome === 'not_checkable') return 'Not checkable yet';
+        // The record could not be read: not "never", which may be untrue.
+        if (outcome === 'unknown') return 'Last check not known: CertMate could not be asked';
+        return 'Never checked';
+    }
+
+    function lastCheckClass(check) {
+        var outcome = lastCheckOutcome(check);
+        if (outcome === 'passed') return 'text-success-fg';
+        if (outcome === 'failed') return 'text-danger-fg';
+        if (outcome === 'reachable') return 'text-label';
+        return 'text-muted';
+    }
+
+    function lastCheckElement(check) {
+        var line = document.createElement('p');
+        line.className = 'text-xs mt-1 break-words ' + lastCheckClass(check);
+        line.setAttribute('data-last-check', lastCheckOutcome(check));
+        line.textContent = lastCheckText(check);
+        return line;
+    }
+
+    function readJSON(response) {
+        return response.json().catch(function () { return {}; }).then(function (body) {
+            return { response: response, body: body || {} };
+        });
+    }
+
+    // A save that checks first. A failed check asks in the page's own
+    // dialog; Save anyway sends the save again with save_anyway, Cancel
+    // sends nothing and resolves null. A check that could not run (no
+    // answer, a refused connection) is a failed check on the server, so it
+    // asks too.
+    function saveWithCheck(url, init) {
+        var joiner = url.indexOf('?') === -1 ? '?' : '&';
+        return fetch(url + joiner + 'check=1', init).then(readJSON).then(function (first) {
+            if (first.response.status !== 422 || first.body.code !== 'ACCOUNT_CHECK_FAILED') return first;
+            var reason = String(((first.body.last_check || {}).reason) || 'no reason given').replace(/[.\s]+$/, '');
+            return CertMate.confirm('The check failed: ' + reason + '. Save anyway?', 'Check failed',
+                { confirmText: 'Save anyway' }).then(function (anyway) {
+                if (!anyway) return null;
+                return fetch(url + joiner + 'check=1&save_anyway=1', init).then(readJSON);
+            });
+        });
+    }
+
+    // What a save says about the check it ran.
+    function savedWithCheckMessage(what, check) {
+        var outcome = lastCheckOutcome(check);
+        if (outcome === 'passed') return { text: what + ' saved; its check passed: ' + check.reason, type: 'success' };
+        if (outcome === 'reachable') {
+            return { text: what + ' saved; its directory answered. ' + check.reason + '.', type: 'info' };
+        }
+        if (outcome === 'failed') return { text: what + ' saved; its check failed: ' + check.reason, type: 'warning' };
+        if (outcome === 'not_checkable') return { text: what + ' saved; it cannot be checked yet', type: 'success' };
+        return { text: what + ' saved', type: 'success' };
     }
 
     // =============================================
@@ -816,6 +927,17 @@
                 renderPropagationField(checkedProvider ? checkedProvider.value : data.dns_provider);
             }
 
+            // A saved PFX password comes back masked: say whether there is one,
+            // since the field itself is always shown empty.
+            var pfxState = document.getElementById('pfx_password_state');
+            if (pfxState) {
+                pfxState.textContent = data.pfx_password
+                    ? 'A password is saved: each certificate is also written as cert.pfx.'
+                    : 'No password saved: no cert.pfx is written.';
+            }
+            var pfxClearBox = document.getElementById('pfx_password_clear');
+            if (pfxClearBox) pfxClearBox.checked = false;
+
             if (data.renewal_threshold_days !== undefined) {
                 var thresholdField = document.getElementById('renewal_threshold_days');
                 if (thresholdField) {
@@ -845,6 +967,12 @@
                     curveField.value = data.default_elliptic_curve;
                 }
             }
+            var clientShapeField = document.getElementById('client_cert_key_shape');
+            if (clientShapeField && data.client_cert_key_type) {
+                clientShapeField.value = data.client_cert_key_type === 'ecdsa'
+                    ? 'ecdsa:' + (data.client_cert_elliptic_curve || 'secp256r1')
+                    : 'rsa:' + (data.client_cert_key_size || 2048);
+            }
             if (typeof toggleDefaultKeyOptions === 'function') {
                 toggleDefaultKeyOptions();
             }
@@ -858,7 +986,7 @@
             } else if (data.api_bearer_token_hash) {
                 var hashedTokenField = document.getElementById('api_bearer_token');
                 if (hashedTokenField) {
-                    hashedTokenField.placeholder = 'API token configured — leave empty to keep, or enter a new one to rotate';
+                    hashedTokenField.placeholder = 'Set (hash only)';
                     addDebugLog('API bearer token already configured (hash present)', 'info');
                 }
             }
@@ -879,7 +1007,11 @@
                     addDebugLog('Challenge type set to ' + data.challenge_type, 'info');
                 }
             }
-            toggleChallengeType();
+            // The DNS providers are not hidden under HTTP-01 (audit P21): a
+            // certificate can choose DNS-01 whatever the default, a wildcard
+            // has to, and the setup wizard sends an HTTP-01 user here to add a
+            // provider. Hidden, there was no Add Account until the default
+            // was changed.
 
             // DNS provider selection
             if (data.dns_provider) {
@@ -899,9 +1031,17 @@
                     // Check if this is old single-account format
                     var route53Default = provider === 'route53' && config.accounts &&
                         Object.keys(config.accounts).length === 1 && config.accounts.default;
-                    if (route53Default || config.api_token || config.access_key_id ||
-                            config.api_key || config.client_token ||
-                            (provider === 'route53' && config.auth_mode === 'iam_role')) {
+                    // A single-account (legacy) config holds the provider's own
+                    // flat string values; a multi-account config holds account
+                    // objects (each with a .name). Detect the legacy shape for
+                    // ANY provider by looking for a non-object value under one of
+                    // its legacy keys, instead of the old hard-coded list of four
+                    // key names that missed every provider past the first nine.
+                    var hasLegacyValues = getLegacyFieldsForProvider(provider).some(function (fieldName) {
+                        var key = fieldName.replace(provider + '_', '');
+                        return config[key] != null && config[key] !== '' && typeof config[key] !== 'object';
+                    });
+                    if (route53Default || hasLegacyValues) {
                         populateLegacyProviderFields(provider, route53Default || config);
                     }
                 }
@@ -929,60 +1069,25 @@
     function populateLegacyProviderFields(provider, config) {
         try {
             addDebugLog('Populating legacy fields for ' + provider, 'info');
+            config = config || {};
 
-            var fieldMappings = {
-                'cloudflare': [
-                    { field: 'cloudflare_api_token', config: 'api_token' }
-                ],
-                'route53': [
-                    { field: 'route53_access_key_id', config: 'access_key_id' },
-                    { field: 'route53_secret_access_key', config: 'secret_access_key' },
-                    { field: 'route53_region', config: 'region' },
-                    { field: 'route53_auth_mode', config: 'auth_mode' },
-                    { field: 'route53_assume_role_arn', config: 'assume_role_arn' }
-                ],
-                'digitalocean': [
-                    { field: 'digitalocean_api_token', config: 'api_token' }
-                ],
-                'azure': [
-                    { field: 'azure_subscription_id', config: 'subscription_id' },
-                    { field: 'azure_resource_group', config: 'resource_group' },
-                    { field: 'azure_tenant_id', config: 'tenant_id' },
-                    { field: 'azure_client_id', config: 'client_id' },
-                    { field: 'azure_client_secret', config: 'client_secret' }
-                ],
-                'google': [
-                    { field: 'google_project_id', config: 'project_id' },
-                    { field: 'google_service_account_key', config: 'service_account_key' }
-                ],
-                'powerdns': [
-                    { field: 'powerdns_api_url', config: 'api_url' },
-                    { field: 'powerdns_api_key', config: 'api_key' }
-                ],
-                'edgedns': [
-                    { field: 'edgedns_client_token', config: 'client_token' },
-                    { field: 'edgedns_client_secret', config: 'client_secret' },
-                    { field: 'edgedns_access_token', config: 'access_token' },
-                    { field: 'edgedns_host', config: 'host' }
-                ],
-                'nsone': [
-                    { field: 'nsone_api_key', config: 'api_key' }
-                ],
-                'dnsmadeeasy': [
-                    { field: 'dnsmadeeasy_api_key', config: 'api_key' },
-                    { field: 'dnsmadeeasy_secret_key', config: 'secret_key' }
-                ]
-            };
-
-            var mappings = fieldMappings[provider] || [];
-            mappings.forEach(function (mapping) {
-                var field = document.getElementById(mapping.field);
-                if (field && provider === 'route53' && mapping.config === 'assume_role_arn') {
+            // Mirror the save path exactly (see the getLegacyFieldsForProvider
+            // loop in saveSettings): the config key is the field id with the
+            // provider prefix stripped by the same String.replace, so every
+            // provider round-trips - not only the nine that used to be listed
+            // here by hand. (The prefix strip is a no-op where the field id and
+            // provider id disagree on hyphen vs underscore, e.g. he-ddns; the
+            // save path stored the key the same way, so both sides agree.)
+            getLegacyFieldsForProvider(provider).forEach(function (fieldName) {
+                var field = document.getElementById(fieldName);
+                if (!field) return;
+                var configKey = fieldName.replace(provider + '_', '');
+                if (provider === 'route53' && configKey === 'assume_role_arn') {
                     // An empty saved ARN must clear the previous value in the form.
                     field.value = config.assume_role_arn || '';
-                } else if (field && config[mapping.config]) {
-                    field.value = config[mapping.config];
-                    addDebugLog('Field ' + mapping.field + ' populated', 'info');
+                } else if (config[configKey]) {
+                    field.value = config[configKey];
+                    addDebugLog('Field ' + fieldName + ' populated', 'info');
                 }
             });
             if (provider === 'route53') toggleRoute53LegacyAuthMode();
@@ -1006,9 +1111,9 @@
         _addAccountTriggerEl = document.activeElement;
 
         var modal = document.getElementById('addAccountModal');
-        // R-2: macro emits `<h3 id="<modalId>-title">` for aria-labelledby
+        // R-2: macro emits `<h2 id="<modalId>-title">` for aria-labelledby
         // wiring; the dynamic per-provider title still lands in the same
-        // <h3>, just renamed from the legacy "modal-title" id.
+        // <h2>, just renamed from the legacy "modal-title" id.
         var modalTitle = document.getElementById('addAccountModal-title');
         var providerFields = document.getElementById('modal-provider-fields');
         var accountNameField = document.getElementById('account-name');
@@ -1060,9 +1165,11 @@
         // Store current provider
         modal.dataset.provider = provider;
 
-        // Show modal
+        // Show modal via the shared, ref-counted scroll lock (see
+        // showEditAccountModal) rather than document.body.style.overflow.
+        var wasHidden = modal.classList.contains('hidden');
         modal.classList.remove('hidden');
-        document.body.style.overflow = 'hidden';
+        if (wasHidden) CertMate.lockScroll();
 
         // Auto-focus the first input field
         setTimeout(function () {
@@ -1080,8 +1187,9 @@
     function closeAddAccountModal() {
         var modal = document.getElementById('addAccountModal');
         if (modal) {
+            var wasOpen = !modal.classList.contains('hidden');
             modal.classList.add('hidden');
-            document.body.style.overflow = '';
+            if (wasOpen) CertMate.unlockScroll();
 
             // Remove Escape key listener
             if (modal._escHandler) {
@@ -1150,9 +1258,13 @@
         editProviderFields.innerHTML = fields;
         if (provider === 'route53') toggleRoute53ModalAuthMode(editProviderFields);
 
-        // Show modal
+        // Show modal. Use the shared, ref-counted scroll lock (it locks the
+        // real <html> scroller and survives stacked modals) instead of poking
+        // document.body.style.overflow, which fought the shared counter and
+        // left the page either stuck locked or unlocked too early.
+        var wasHidden = modal.classList.contains('hidden');
         modal.classList.remove('hidden');
-        document.body.style.overflow = 'hidden';
+        if (wasHidden) CertMate.lockScroll();
 
         // Auto-focus the first input field
         setTimeout(function () {
@@ -1170,8 +1282,9 @@
     function closeEditAccountModal() {
         var modal = document.getElementById('editAccountModal');
         if (modal) {
+            var wasOpen = !modal.classList.contains('hidden');
             modal.classList.add('hidden');
-            document.body.style.overflow = '';
+            if (wasOpen) CertMate.unlockScroll();
 
             // Remove Escape key listener
             if (modal._escHandler) {
@@ -1400,7 +1513,11 @@
         for (var i = 0; i < requiredFields.length; i++) {
             var field = requiredFields[i];
             if (!field.value || !field.value.trim()) {
-                validationError = (field.placeholder || field.name) + ' is required';
+                // The field's label, not its placeholder: that read "Enter your
+                // Cloudflare API token is required" (UX audit, 2026-11-17).
+                var fieldLabel = field.id && providerFieldsContainer.querySelector('label[for="' + field.id + '"]');
+                var fieldName = fieldLabel ? fieldLabel.textContent.replace(/\*\s*$/, '').trim() : field.name;
+                validationError = fieldName + ' is required';
                 break;
             }
         }
@@ -1419,25 +1536,24 @@
 
         addDebugLog('Account payload: ' + JSON.stringify(payload, null, 2), 'info');
 
-        // Send to backend
-        fetch('/api/dns/' + provider + '/accounts', {
+        // Send to backend, checking the credentials first (P39).
+        saveWithCheck('/api/dns/' + encodeURIComponent(provider) + '/accounts', {
             method: 'POST',
             headers: {
                 'Content-Type': 'application/json'
             },
             body: JSON.stringify(payload)
         })
-            .then(function (response) {
-                if (!response.ok) {
-                    return response.text().then(function (errorData) {
-                        throw new Error('HTTP ' + response.status + ': ' + errorData);
-                    });
+            .then(function (answer) {
+                if (!answer) return; // Cancelled after a failed check: nothing saved, the form stays open.
+                if (!answer.response.ok) {
+                    // The server's own sentence when it sent one: a name
+                    // already in use answers 409 and says what to do.
+                    throw new Error(answer.body.error || ('HTTP ' + answer.response.status));
                 }
-                return response.json();
-            })
-            .then(function (result) {
-                addDebugLog('Account created: ' + result.account_id, 'info');
-                showMessage('Account "' + accountName + '" created successfully', 'success');
+                addDebugLog('Account created: ' + accountId, 'info');
+                var said = savedWithCheckMessage('Account "' + accountName + '"', answer.body.last_check);
+                showMessage(said.text, said.type);
 
                 // Refresh settings and close modal
                 return loadSettings().then(function () {
@@ -1488,25 +1604,22 @@
 
         addDebugLog('Updated account data: ' + JSON.stringify(accountData, null, 2), 'info');
 
-        // Send to backend
-        fetch('/api/dns/' + provider + '/accounts/' + accountId, {
+        // Send to backend, checking the credentials first (P39).
+        saveWithCheck('/api/dns/' + encodeURIComponent(provider) + '/accounts/' + encodeURIComponent(accountId), {
             method: 'PUT',
             headers: {
                 'Content-Type': 'application/json'
             },
             body: JSON.stringify(accountData)
         })
-            .then(function (response) {
-                if (!response.ok) {
-                    return response.text().then(function (errorData) {
-                        throw new Error('HTTP ' + response.status + ': ' + errorData);
-                    });
+            .then(function (answer) {
+                if (!answer) return; // Cancelled after a failed check: nothing saved, the form stays open.
+                if (!answer.response.ok) {
+                    throw new Error(answer.body.error || ('HTTP ' + answer.response.status));
                 }
-                return response.json();
-            })
-            .then(function (result) {
                 addDebugLog('Account updated: ' + accountId, 'info');
-                showMessage('Account "' + accountData.name + '" updated successfully', 'success');
+                var said = savedWithCheckMessage('Account "' + accountData.name + '"', answer.body.last_check);
+                showMessage(said.text, said.type);
 
                 // Refresh settings and close modal
                 return loadSettings().then(function () {
@@ -1524,7 +1637,8 @@
     // =============================================
 
     function deleteAccount(provider, accountId) {
-        CertMate.confirm('Are you sure you want to delete this account? This action cannot be undone.', 'Delete Account').then(function (confirmed) {
+        CertMate.confirm('Delete the ' + provider + ' account "' + accountId + '"? This cannot be undone. ' +
+            'An account that certificates renew through is refused, and the refusal names them.', 'Delete Account').then(function (confirmed) {
             if (!confirmed) return;
 
             addDebugLog('Deleting account ' + provider + ':' + accountId, 'info');
@@ -1536,7 +1650,11 @@
                 .then(function (response) {
                     if (!response.ok) {
                         return response.text().then(function (t) {
-                            throw new Error('HTTP ' + response.status + ': ' + t);
+                            // The server's sentence when it sent one: an account
+                            // in use answers 409 and names its certificates.
+                            var said = null;
+                            try { said = JSON.parse(t).error; } catch (_) { /* not JSON */ }
+                            throw new Error(said || ('HTTP ' + response.status + ': ' + t));
                         });
                     }
                     addDebugLog('Account deleted: ' + accountId, 'info');
@@ -1577,8 +1695,9 @@
                     accountsListContainer.appendChild(accountCard);
                 });
 
-                // Hide legacy config if we have multi-account data
-                if (legacyConfigContainer && providerData.accounts.some(function (acc) { return acc.id !== 'default'; })) {
+                // One place per credential: once a provider has an account,
+                // its card's Edit is where the credential changes.
+                if (legacyConfigContainer) {
                     legacyConfigContainer.style.display = 'none';
                 }
             } else {
@@ -1595,6 +1714,19 @@
     // Create account card element
     // =============================================
 
+    // One action row for a DNS account and a CA account (#1511, P42): the
+    // same small outlined buttons with the same icons. A DNS account's Edit
+    // and Delete were white with a border and icons, a CA account's tinted
+    // chips with neither. The small size: the row holds three to four
+    // actions beside the account's name and its last check.
+    var ACCOUNT_ACTION = 'btn btn-secondary btn-sm';
+    var ACCOUNT_DELETE = ACCOUNT_ACTION + ' text-danger-fg';
+    var ACCOUNT_ICONS = { check: 'fa-plug', edit: 'fa-pen', delete: 'fa-trash-alt' };
+
+    function accountButtonHtml(action, label) {
+        return '<i class="fas ' + ACCOUNT_ICONS[action] + ' mr-1" aria-hidden="true"></i>' + label;
+    }
+
     function createAccountCard(provider, account, isDefault) {
         var card = document.createElement('div');
         card.className = 'bg-input border border-border rounded-lg p-4';
@@ -1605,36 +1737,71 @@
         var safeProvider = escapeHtml(provider);
 
         var descHtml = account.description ? '<p class="text-xs text-muted mt-1">' + safeDesc + '</p>' : '';
-        var defaultBadge = isDefault ? '<span class="inline-flex items-center px-2 py-0.5 rounded text-xs font-medium bg-info-surface text-blue-800 dark:text-blue-400"><i class="fas fa-star mr-1"></i>Default</span>' : '';
+        var defaultBadge = isDefault ? '<span class="inline-flex items-center px-2 py-0.5 rounded text-xs font-medium bg-info-surface text-blue-800 dark:text-blue-400"><i aria-hidden="true" class="fas fa-star mr-1"></i>Default</span>' : '';
+
+        // An account the server says cannot issue (#1469): the empty "default"
+        // a fresh instance carries, or one missing a required field.
+        var noCredentialsBadge = account.hasCredentials === false
+            ? '<span class="inline-flex items-center px-2 py-0.5 rounded text-xs font-medium bg-warning-surface text-warning-fg">No credentials</span>'
+            : '';
 
         card.innerHTML =
-            '<div class="flex items-center justify-between">' +
-            '<div class="flex-1">' +
-            '<div class="flex items-center space-x-2">' +
-            '<h5 class="text-sm font-medium text-foreground">' + safeName + '</h5>' +
-            defaultBadge +
+            // Wraps: with Check credentials the three buttons squeezed the
+            // name and the last check into a column a word wide on a phone.
+            '<div class="flex flex-wrap items-center justify-between gap-3">' +
+            '<div class="flex-1 min-w-40">' +
+            // Wraps: with both badges the row was 3 px wider than a 360 px phone.
+            '<div class="flex flex-wrap items-center gap-2">' +
+            '<h4 class="text-sm font-medium text-foreground">' + safeName + '</h4>' +
+            defaultBadge + noCredentialsBadge +
             '</div>' +
             descHtml +
-            '<div class="text-xs text-gray-400 dark:text-gray-500 mt-1">ID: ' + safeId + '</div>' +
+            '<div class="text-xs text-muted mt-1">ID: ' + safeId + '</div>' +
+            '<div data-last-check-slot></div>' +
             '</div>' +
-            '<div class="flex items-center space-x-2">' +
+            '<div class="flex flex-wrap items-center gap-2">' +
+            '<button type="button" data-action="check" data-provider="' + safeProvider + '" data-account-id="' + safeId + '"' +
+            ' class="' + ACCOUNT_ACTION + '">' + accountButtonHtml('check', 'Check credentials') + '</button>' +
             '<button type="button" data-action="edit" data-provider="' + safeProvider + '" data-account-id="' + safeId + '"' +
-            ' class="inline-flex items-center px-2 py-1 border border-border shadow-sm text-xs font-medium rounded text-label bg-white dark:bg-gray-600 hover:bg-gray-50 dark:hover:bg-gray-500 focus:outline-none focus:ring-2 focus:ring-offset-2 focus:ring-primary">' +
-            '<i class="fas fa-edit mr-1"></i>' +
-            'Edit' +
-            '</button>' +
+            ' class="' + ACCOUNT_ACTION + '">' + accountButtonHtml('edit', 'Edit') + '</button>' +
             '<button type="button" data-action="delete" data-provider="' + safeProvider + '" data-account-id="' + safeId + '"' +
-            ' class="inline-flex items-center px-2 py-1 border border-red-300 shadow-sm text-xs font-medium rounded text-red-700 bg-white hover:bg-red-50 focus:outline-none focus:ring-2 focus:ring-offset-2 focus:ring-red-500">' +
-            '<i class="fas fa-trash mr-1"></i>' +
-            'Delete' +
-            '</button>' +
+            ' class="' + ACCOUNT_DELETE + '">' + accountButtonHtml('delete', 'Delete') + '</button>' +
             '</div>' +
             '</div>';
 
+        card.querySelector('[data-last-check-slot]').replaceWith(lastCheckElement(account.lastCheck));
+
         // Attach event listeners safely (no inline onclick with string interpolation)
+        card.querySelector('[data-action="check"]').addEventListener('click', function (event) {
+            checkDNSAccount(provider, account, event.currentTarget);
+        });
         card.querySelector('[data-action="edit"]').addEventListener('click', function () { showEditAccountModal(provider, account.id); });
         card.querySelector('[data-action="delete"]').addEventListener('click', function () { deleteAccount(provider, account.id); });
         return card;
+    }
+
+    // One read-only call to the provider, run by the server, which keeps the
+    // result; the card and the provider tile follow it.
+    function checkDNSAccount(provider, account, button) {
+        if (button) button.disabled = true;
+        return fetch('/api/dns/' + encodeURIComponent(provider) + '/accounts/' +
+            encodeURIComponent(account.id) + '/check', { method: 'POST', headers: API_HEADERS })
+            .then(readJSON)
+            .then(function (answer) {
+                if (!answer.response.ok || !answer.body.last_check) {
+                    throw new Error(answer.body.error || ('HTTP ' + answer.response.status));
+                }
+                account.lastCheck = answer.body.last_check;
+                var outcome = lastCheckOutcome(account.lastCheck);
+                showMessage(account.name + ': ' + lastCheckText(account.lastCheck),
+                    outcome === 'passed' ? 'success' : outcome === 'failed' ? 'error' : 'info');
+                updateProviderStatusIndicators();
+                updateAccountLists();
+            })
+            .catch(function (error) {
+                showMessage('Could not check the account: ' + error.message, 'error');
+            })
+            .then(function () { if (button && button.isConnected) button.disabled = false; });
     }
 
     // =============================================
@@ -1653,7 +1820,7 @@
 
         if (button) {
             button.disabled = true;
-            button.innerHTML = '<i class="fas fa-spinner fa-spin mr-1"></i>Creating...';
+            button.innerHTML = '<i aria-hidden="true" class="fas fa-spinner fa-spin mr-1"></i>Creating...';
         }
 
         // Map legacy backup types to new unified format
@@ -1669,7 +1836,10 @@
             },
             body: JSON.stringify({
                 type: backupType,
-                reason: 'manual_backup'
+                reason: 'manual_backup',
+                // Offered only when backups are encrypted at rest (the box is
+                // rendered then): a complete backup can restore the instance.
+                include_secrets: !!(document.getElementById('backupIncludeSecrets') || {}).checked
             })
         })
             .then(function (response) {
@@ -1746,7 +1916,7 @@
         var originalText = button ? button.innerHTML : '';
         if (button) {
             button.disabled = true;
-            button.innerHTML = '<i class="fas fa-spinner fa-spin mr-2"></i>Uploading...';
+            button.innerHTML = '<i aria-hidden="true" class="fas fa-spinner fa-spin mr-2"></i>Uploading...';
         }
 
         var payload = new FormData();
@@ -1813,8 +1983,8 @@
                 if (backupList) {
                     backupList.innerHTML =
                         '<div class="p-4 text-center text-red-500 dark:text-red-400">' +
-                        '<i class="fas fa-exclamation-triangle mr-2"></i>' +
-                        'Error loading backups: ' + error.message +
+                        '<i aria-hidden="true" class="fas fa-exclamation-triangle mr-2"></i>' +
+                        'Error loading backups: ' + CertMate.escapeHtml(error.message) +
                         '</div>';
                 }
             });
@@ -1833,7 +2003,7 @@
         if (backups.unified && backups.unified.length === 0) {
             unifiedBackupList.innerHTML =
                 '<div class="p-4 text-center text-muted">' +
-                '<i class="fas fa-archive mr-2"></i>' +
+                '<i aria-hidden="true" class="fas fa-archive mr-2"></i>' +
                 'No backups yet' +
                 '<div class="text-xs mt-1">Create your first backup above!</div>' +
                 '</div>';
@@ -1849,7 +2019,7 @@
             function backupRow(backup) {
                 var metadata = backup.metadata || {};
                 var createdDate = CertMate.formatDateTime(metadata.created || metadata.timestamp);
-                var sizeMB = Math.round((metadata.size || 0) / (1024 * 1024) * 10) / 10;
+                var size = CertMate.formatBytes(metadata.size);
                 var reason = metadata.backup_reason || metadata.reason || 'manual';
                 var domains = metadata.total_domains || (metadata.domains && metadata.domains.length) || 0;
                 var safeFilename = escapeHtml(backup.filename);
@@ -1894,7 +2064,7 @@
                         '<div class="flex items-center flex-wrap gap-x-2 gap-y-0.5 text-xs text-muted mt-0.5">' +
                             '<span>' + escapeHtml(createdDate) + '</span>' +
                             '<span aria-hidden="true">·</span>' +
-                            '<span>' + sizeMB + ' MB</span>' +
+                            '<span>' + size + '</span>' +
                             '<span aria-hidden="true">·</span>' +
                             '<span>' + domains + ' domains</span>' +
                             '<span aria-hidden="true">·</span>' +
@@ -1904,11 +2074,11 @@
                         '</div>' +
                     '</div>' +
                     '<div class="flex items-center gap-0.5 shrink-0">' +
-                        '<button data-action="download-backup" data-backup-type="unified" data-filename="' + safeFilename + '" class="' + iconBtn + ' text-info-fg hover:bg-blue-50 dark:hover:bg-blue-900/30" title="Download backup" aria-label="Download ' + safeFilename + '"><i class="fas fa-download text-sm"></i></button>' +
+                        '<button data-action="download-backup" data-backup-type="unified" data-filename="' + safeFilename + '" class="' + iconBtn + ' text-info-fg hover:bg-blue-50 dark:hover:bg-blue-900/30" title="Download backup" aria-label="Download ' + safeFilename + '"><i aria-hidden="true" class="fas fa-download text-sm"></i></button>' +
                         (canRestore
-                            ? '<button data-action="restore-backup" data-backup-type="unified" data-filename="' + safeFilename + '" class="' + iconBtn + ' text-success-fg hover:bg-green-50 dark:hover:bg-green-900/30" title="Restore backup" aria-label="Restore ' + safeFilename + '"><i class="fas fa-rotate-left text-sm"></i></button>'
-                            : '<button disabled data-backup-type="unified" data-filename="' + safeFilename + '" class="' + iconBtn + ' text-muted opacity-40 cursor-not-allowed" title="Cannot restore: ' + blockedReason + '" aria-label="Cannot restore ' + safeFilename + ': ' + blockedReason + '"><i class="fas fa-rotate-left text-sm"></i></button>') +
-                        '<button data-action="delete-backup" data-backup-type="unified" data-filename="' + safeFilename + '" class="' + iconBtn + ' text-danger-fg hover:bg-red-50 dark:hover:bg-red-900/30" title="Delete backup" aria-label="Delete ' + safeFilename + '"><i class="fas fa-trash text-sm"></i></button>' +
+                            ? '<button data-action="restore-backup" data-backup-type="unified" data-filename="' + safeFilename + '" class="' + iconBtn + ' text-success-fg hover:bg-green-50 dark:hover:bg-green-900/30" title="Restore backup" aria-label="Restore ' + safeFilename + '"><i aria-hidden="true" class="fas fa-rotate-left text-sm"></i></button>'
+                            : '<button disabled data-backup-type="unified" data-filename="' + safeFilename + '" class="' + iconBtn + ' text-muted opacity-40 cursor-not-allowed" title="Cannot restore: ' + blockedReason + '" aria-label="Cannot restore ' + safeFilename + ': ' + blockedReason + '"><i aria-hidden="true" class="fas fa-rotate-left text-sm"></i></button>') +
+                        '<button data-action="delete-backup" data-backup-type="unified" data-filename="' + safeFilename + '" class="' + iconBtn + ' text-danger-fg hover:bg-red-50 dark:hover:bg-red-900/30" title="Delete backup" aria-label="Delete ' + safeFilename + '"><i aria-hidden="true" class="fas fa-trash text-sm"></i></button>' +
                     '</div>' +
                 '</div>';
             }
@@ -1932,7 +2102,7 @@
                 var remaining = all.length - visible;
                 if (remaining > 0) {
                     html += '<button type="button" id="backup-show-more" class="w-full mt-1 px-3 py-2 text-xs font-medium text-info-fg border border-border rounded-lg hover:bg-hover transition-colors">' +
-                        '<i class="fas fa-chevron-down mr-1.5"></i>Show ' + Math.min(8, remaining) + ' more (' + remaining + ' hidden)' +
+                        '<i aria-hidden="true" class="fas fa-chevron-down mr-1.5"></i>Show ' + Math.min(8, remaining) + ' more (' + remaining + ' hidden)' +
                     '</button>';
                 }
                 unifiedBackupList.innerHTML = html;
@@ -2001,7 +2171,7 @@
             return;
         }
 
-        CertMate.confirm('Are you sure you want to restore from "' + escapeHtml(filename) + '"? This will atomically restore both settings and certificates, creating a backup of your current configuration first.', 'Restore Backup').then(function (confirmed) {
+        CertMate.confirm('Are you sure you want to restore from "' + filename + '"? This will atomically restore both settings and certificates, creating a backup of your current configuration first.', 'Restore Backup').then(function (confirmed) {
             if (!confirmed) return;
 
             addDebugLog('Restoring from backup: ' + filename, 'info');
@@ -2086,7 +2256,7 @@
             return;
         }
 
-        CertMate.confirm('Are you sure you want to delete the backup "' + escapeHtml(filename) + '"? This action cannot be undone.', 'Delete Backup').then(function (confirmed) {
+        CertMate.confirm('Are you sure you want to delete the backup "' + filename + '"? This action cannot be undone.', 'Delete Backup').then(function (confirmed) {
             if (!confirmed) return;
 
             addDebugLog('Deleting backup: ' + filename, 'info');
@@ -2211,6 +2381,9 @@
             });
         }
 
+        // A result belongs to the account it was checked for.
+        showCATestResult(null);
+
         // Update hint text based on selected CA
         var hintElement = document.getElementById('ca-test-hint');
         if (hintElement) {
@@ -2252,6 +2425,7 @@
         var list = document.getElementById('configured-ca-list');
         var types = document.getElementById('add-ca-type');
         list.replaceChildren();
+        var allUsable = true;
         configuredCAProviders.forEach(function (provider) {
             var config = ((currentSettings.ca_providers || {})[provider]) || {};
             var accounts = config.accounts || {default: config};
@@ -2265,6 +2439,29 @@
                 name.textContent = (option ? option.textContent : provider) + ' - ' +
                     (account.name || (accountId === 'default' ? 'Default account' : accountId));
                 row.appendChild(name);
+                // Listed is not usable: an account the create form would
+                // refuse says what it lacks, and opens to add it.
+                var missing = CertMate.caAccountMissing(provider, account, currentSettings);
+                var check = caAccountChecks === null ? { outcome: 'unknown' }
+                    : ((caAccountChecks[provider] || {})[accountId] || null);
+                var checkLine = lastCheckElement(check);
+                checkLine.classList.remove('mt-1');
+                checkLine.classList.add('w-full', 'order-last');
+                row.appendChild(checkLine);
+                if (missing.length) {
+                    allUsable = false;
+                    var lacks = document.createElement('span');
+                    lacks.className = 'text-xs font-medium text-warning-fg';
+                    lacks.textContent = 'No ' + CertMate.caAccountMissingText(missing, 'noun', 'or') +
+                        ': cannot issue';
+                    row.appendChild(lacks);
+                    var complete = document.createElement('button');
+                    complete.type = 'button';
+                    complete.textContent = missing.length === 1 && missing[0] === 'email' ? 'Add email' : 'Complete account';
+                    complete.className = 'btn btn-sm bg-warning-surface text-warning-fg hover:bg-hover';
+                    complete.addEventListener('click', function () { openCAAccountModal(provider, accountId); });
+                    row.appendChild(complete);
+                }
                 var selectedAccount = ((currentSettings.default_ca_accounts || {})[provider]) ||
                     (accounts.default ? 'default' : Object.keys(accounts)[0]);
                 var perCA = selectedAccount === accountId;
@@ -2284,25 +2481,35 @@
                 var global = document.createElement('button');
                 global.type = 'button';
                 global.textContent = globalDefault ? 'Global default' : 'Make global default';
+                // The global default is a state, not an unavailable action:
+                // tinted and not dimmed, though it cannot be pressed.
                 global.className = globalDefault
-                    ? 'text-xs px-2 py-1 rounded bg-info-surface text-info-fg'
-                    : 'text-xs px-2 py-1 rounded bg-surface-2 text-label hover:bg-hover';
+                    ? 'btn btn-sm bg-info-surface text-info-fg disabled:opacity-100 disabled:cursor-default'
+                    : ACCOUNT_ACTION;
                 global.disabled = globalDefault;
                 global.addEventListener('click', function () {
                     setDefaultCAAccount(provider, accountId, account, true);
                 });
                 row.appendChild(global);
+                var checkButton = document.createElement('button');
+                checkButton.type = 'button';
+                checkButton.innerHTML = accountButtonHtml('check', 'Check credentials');
+                checkButton.className = ACCOUNT_ACTION;
+                checkButton.addEventListener('click', function () {
+                    checkCAAccount(provider, accountId, checkButton);
+                });
+                row.appendChild(checkButton);
                 var edit = document.createElement('button');
                 edit.type = 'button';
-                edit.textContent = 'Edit';
-                edit.className = 'text-xs px-2 py-1 rounded bg-info-surface text-info-fg hover:bg-blue-200 dark:hover:bg-blue-900/50';
+                edit.innerHTML = accountButtonHtml('edit', 'Edit');
+                edit.className = ACCOUNT_ACTION;
                 edit.addEventListener('click', function () { openCAAccountModal(provider, accountId); });
                 row.appendChild(edit);
                 var remove = document.createElement('button');
                 remove.type = 'button';
-                remove.textContent = 'Delete';
-                remove.className = 'text-xs px-2 py-1 rounded bg-danger-surface text-danger-fg ' +
-                    (globalDefault ? 'opacity-50 cursor-not-allowed' : 'hover:bg-red-200 dark:hover:bg-red-900/40');
+                remove.innerHTML = accountButtonHtml('delete', 'Delete');
+                // .btn dims a disabled button and shows it cannot be pressed.
+                remove.className = ACCOUNT_DELETE;
                 remove.disabled = globalDefault;
                 remove.title = globalDefault ? 'Choose another global default CA account before deleting this one' : '';
                 remove.addEventListener('click', function () { deleteCAAccount(provider, accountId); });
@@ -2310,6 +2517,67 @@
                 list.appendChild(row);
             });
         });
+        // The heading is never green (P39): a CA check proves that the
+        // directory answers, not that an account works. A warning when an
+        // account cannot issue or its last check failed; otherwise no colour.
+        var anyFailed = configuredCAProviders.some(function (provider) {
+            return Object.keys((caAccountChecks || {})[provider] || {}).some(function (id) {
+                return lastCheckOutcome(caAccountChecks[provider][id]) === 'failed';
+            });
+        });
+        var status = document.querySelector('[data-ca-accounts-status]');
+        if (status) {
+            status.className = (!allUsable || anyFailed)
+                ? 'fas fa-fw fa-exclamation-triangle mr-2 text-warning-fg'
+                : 'fas fa-fw fa-info-circle mr-2 text-muted';
+        }
+    }
+
+    // The last checks of the CA accounts, from the server. Never rejects: a
+    // failed read draws every account's last check as not known, not green.
+    function loadCAAccountChecks() {
+        return fetch('/api/web/settings/ca-account-checks', { headers: API_HEADERS })
+            .then(function (response) {
+                if (!response.ok) throw new Error('HTTP ' + response.status);
+                return response.json();
+            })
+            .then(function (list) {
+                caAccountChecks = {};
+                (Array.isArray(list) ? list : []).forEach(function (entry) {
+                    if (!entry || !entry.provider) return;
+                    (caAccountChecks[entry.provider] = caAccountChecks[entry.provider] || {})[entry.account_id] =
+                        entry.last_check || null;
+                });
+            })
+            .catch(function (error) {
+                caAccountChecks = null;
+                addDebugLog('Could not read the CA account checks: ' + error.message, 'error');
+            })
+            .then(function () { renderConfiguredCAProviders(); });
+    }
+
+    function checkCAAccount(provider, accountId, button) {
+        if (button) button.disabled = true;
+        return fetch('/api/web/settings/ca-providers/' + encodeURIComponent(provider) + '/accounts/' +
+            encodeURIComponent(accountId) + '/check', { method: 'POST', headers: API_HEADERS })
+            .then(readJSON)
+            .then(function (answer) {
+                if (!answer.response.ok || !answer.body.last_check) {
+                    throw new Error(answer.body.error || ('HTTP ' + answer.response.status));
+                }
+                var outcome = lastCheckOutcome(answer.body.last_check);
+                showMessage(accountId + ': ' + lastCheckText(answer.body.last_check),
+                    outcome === 'passed' ? 'success' : outcome === 'failed' ? 'error' : 'info');
+                // After a failed read the other accounts' checks are not known
+                // here: read them all again rather than draw them as never checked.
+                if (caAccountChecks === null) return loadCAAccountChecks();
+                (caAccountChecks[provider] = caAccountChecks[provider] || {})[accountId] = answer.body.last_check;
+                renderConfiguredCAProviders();
+            })
+            .catch(function (error) {
+                showMessage('Could not check the CA account: ' + error.message, 'error');
+            })
+            .then(function () { if (button && button.isConnected) button.disabled = false; });
     }
 
     function currentCAAccountConfig() {
@@ -2381,16 +2649,18 @@
         // The account's default ACME profile (#395); '' clears it.
         var profileField = document.getElementById('ca-account-acme-profile');
         if (profileField) config.acme_profile = profileField.value;
-        fetch('/api/web/settings/ca-providers/' + encodeURIComponent(provider) +
+        // The save checks the account first (P39): a failed check asks
+        // before anything is saved.
+        saveWithCheck('/api/web/settings/ca-providers/' + encodeURIComponent(provider) +
             '/accounts/' + encodeURIComponent(name) + (editingCAAccount ? '' : '?create=1'), {
             method: 'POST', headers: API_HEADERS, body: JSON.stringify(config)
-        }).then(function (response) {
-            return response.json().then(function (body) {
-                if (!response.ok) throw new Error(body.error || 'Unable to save CA account');
-                document.getElementById('caAccountModal').classList.add('hidden');
-                showMessage('CA account saved', 'success');
-                return loadSettings();
-            });
+        }).then(function (answer) {
+            if (!answer) return; // Cancelled after a failed check: nothing saved, the dialog stays open.
+            if (!answer.response.ok) throw new Error(answer.body.error || 'Unable to save CA account');
+            document.getElementById('caAccountModal').classList.add('hidden');
+            var said = savedWithCheckMessage('CA account', answer.body.last_check);
+            showMessage(said.text, said.type);
+            return loadSettings();
         }).catch(function (error) { showMessage(error.message, 'error'); });
     }
 
@@ -2429,6 +2699,23 @@
     // =============================================
     // Test CA Provider
     // =============================================
+
+    // The result of "Check configuration", written in the dialog as well as
+    // in a toast: it was only a toast, and once that went the dialog said
+    // nothing about the check (P34). `ok` null clears it.
+    function showCATestResult(ok, text) {
+        var el = document.getElementById('ca-test-result');
+        if (!el) return;
+        el.classList.remove('text-success-fg', 'text-danger-fg');
+        if (ok === null) {
+            el.textContent = '';
+            el.classList.add('hidden');
+            return;
+        }
+        el.textContent = text;
+        el.classList.add(ok ? 'text-success-fg' : 'text-danger-fg');
+        el.classList.remove('hidden');
+    }
 
     function testCAProvider() {
         var caProvider = editingCAProvider;
@@ -2541,8 +2828,9 @@
         var testButton = document.querySelector('button[data-click="testCAProvider"]');
         if (!testButton) return;
         var originalText = testButton.innerHTML;
-        testButton.innerHTML = '<i class="fas fa-spinner fa-spin mr-1"></i> Testing...';
+        testButton.innerHTML = '<i aria-hidden="true" class="fas fa-spinner fa-spin mr-1"></i> Testing...';
         testButton.disabled = true;
+        showCATestResult(null);
 
         fetch('/api/settings/test-ca-provider', {
             method: 'POST',
@@ -2558,15 +2846,18 @@
                 return response.json().then(function (result) {
                     if (response.ok && result.success) {
                         showMessage('CA connection test successful! ' + result.message, 'success');
+                        showCATestResult(true, 'Check passed: ' + result.message);
                     } else {
                         var errorMsg = result.message || result.error || 'Unknown error occurred';
                         showMessage('CA connection test failed: ' + errorMsg, 'error');
+                        showCATestResult(false, 'Check failed: ' + errorMsg);
                     }
                 });
             })
             .catch(function (error) {
                 console.error('Error testing CA provider:', error);
                 showMessage('Error testing CA provider connection. Please check your network connection.', 'error');
+                showCATestResult(false, 'Check failed: the request did not reach CertMate. Please check your network connection.');
             })
             .then(function () {
                 // finally block equivalent - restore button state
@@ -2810,27 +3101,44 @@
         return config;
     }
 
+    // What the settings answer said about storage when the page loaded, secrets masked. A
+    // secret field the page left empty is still configured when this has it for the same
+    // backend (#1424): the page never fills a saved secret back in, and Test, Migrate and
+    // Save all read an empty secret as "use the stored one".
+    var savedStorageConfig = {};
+
+    function savedSecret(backend, key) {
+        var block = (savedStorageConfig[backend] && typeof savedStorageConfig[backend] === 'object')
+            ? savedStorageConfig[backend]
+            : (savedStorageConfig.backend === backend ? savedStorageConfig : {});
+        return !!(block[key] || block[key + '_file'] || block[key + '_env']);
+    }
+
+    function hasSecret(backend, config, key) {
+        return !!config[key] || savedSecret(backend, key);
+    }
+
     function validateStorageConfig(backend, config) {
         switch (backend) {
             case 'local_filesystem':
                 return config.cert_dir && config.cert_dir.trim() !== '';
 
             case 'azure_keyvault':
-                return config.vault_url && config.tenant_id && config.client_id && config.client_secret;
+                return config.vault_url && config.tenant_id && config.client_id && hasSecret(backend, config, 'client_secret');
 
             case 'aws_secrets_manager':
-                return config.auth_mode === 'iam_role' || (config.access_key_id && config.secret_access_key);
+                return config.auth_mode === 'iam_role' || (hasSecret(backend, config, 'access_key_id') && hasSecret(backend, config, 'secret_access_key'));
 
             case 'hashicorp_vault':
-                return config.vault_url && config.vault_token;
+                return config.vault_url && hasSecret(backend, config, 'vault_token');
 
             case 'infisical':
-                return config.client_id && config.client_secret && config.project_id;
+                return config.client_id && hasSecret(backend, config, 'client_secret') && config.project_id;
 
             case 's3_compatible':
                 if (!config.bucket || (config.assume_role_arn && config.endpoint_url)) return false;
                 if (config.auth_mode === 'iam_role') return !config.endpoint_url;
-                return config.access_key_id && config.secret_access_key;
+                return hasSecret(backend, config, 'access_key_id') && hasSecret(backend, config, 'secret_access_key');
 
             default:
                 return false;
@@ -2844,7 +3152,9 @@
     function loadCAProviderSettings(settings) {
         document.getElementById('default-ca').value = settings.default_ca || 'letsencrypt';
         configuredCAProviders = CertMate.configuredCAProviders(settings);
-        renderConfiguredCAProviders();
+        // Drawn once, with the last checks: drawn first without them, each
+        // row would grow by its check's line when the answer came.
+        loadCAAccountChecks();
         editingCAProvider = '';
         editingCAAccount = '';
         toggleCAProviderConfig();
@@ -2852,6 +3162,7 @@
 
     function loadStorageBackendSettings(settings) {
         var storageConfig = settings.certificate_storage || {};
+        savedStorageConfig = storageConfig;
         var backend = storageConfig.backend || 'local_filesystem';
 
         // Set backend selection
@@ -2906,9 +3217,14 @@
                 // Support both nested ({infisical:{...}}) and legacy flat format
                 var infisicalConfig = storageConfig.infisical || storageConfig;
                 document.getElementById('infisical-site-url').value = infisicalConfig.site_url || 'https://app.infisical.com';
+                // The client ID is not a secret, and the settings answer sends it. Left empty, the
+                // next Save of any setting wrote '' over the stored one, because only
+                // secret-named fields are read as "keep" (#1424): Infisical then failed at start
+                // and storage fell back to the local disk.
+                document.getElementById('infisical-client-id').value = infisicalConfig.client_id || '';
                 document.getElementById('infisical-project-id').value = infisicalConfig.project_id || '';
                 document.getElementById('infisical-environment').value = infisicalConfig.environment || 'prod';
-                // Don't populate client credentials for security
+                // Don't populate the client secret for security
                 break;
 
             case 's3_compatible':
@@ -3028,6 +3344,44 @@
     // Storage migration
     // =============================================
 
+    // What the migration writes into the target the Settings form shows,
+    // from that backend's store_certificate (modules/core/storage_backends.py):
+    // the local filesystem, Infisical and Azure Key Vault secrets write each
+    // file sent and leave the others; AWS Secrets Manager, HashiCorp Vault and
+    // S3 write one secret or object; Azure's certificate object is imported as
+    // a new version and needs a private key, and in "both" the secrets are
+    // written before that import (#1511 review).
+    var MIGRATION_EFFECT = {
+        local_filesystem: 'Copies each certificate in the source into the local directory shown in Settings: ' +
+            'its files are written over those of a certificate with the same name there, and a file the source does not have stays as it was.',
+        aws_secrets_manager: 'Copies each certificate in the source into AWS Secrets Manager shown in Settings, ' +
+            'as one secret, replacing a certificate with the same name there whole.',
+        hashicorp_vault: 'Copies each certificate in the source into the HashiCorp Vault shown in Settings, ' +
+            'as one secret, replacing a certificate with the same name there whole.',
+        s3_compatible: 'Copies each certificate in the source into the S3-compatible bucket shown in Settings, ' +
+            'as one object, replacing a certificate with the same name there whole.',
+        infisical: 'Copies each certificate in the source into the Infisical project shown in Settings: ' +
+            'each file is written as its own secret over one with the same name, and a file the source does not have stays as it was.',
+        'azure_keyvault:secrets': 'Copies each certificate in the source into Azure Key Vault (secrets only) shown in Settings: ' +
+            'each file is written as its own secret over one with the same name, and a file the source does not have stays as it was.',
+        'azure_keyvault:certificate': 'Copies each certificate in the source into Azure Key Vault (certificate object only) shown in Settings, ' +
+            'as a new version of the certificate object with the same name, built only from the certificate, chain and key the source has. ' +
+            'A certificate without a private key cannot be imported: it is counted as failed and nothing is written for it.',
+        'azure_keyvault:both': 'Copies each certificate in the source into Azure Key Vault (secrets and certificate object) shown in Settings: ' +
+            'each file is written as its own secret over one with the same name, and a file the source does not have stays as it was; ' +
+            'then a new version of the certificate object is imported. A certificate without a private key cannot be imported, and ' +
+            'its secrets are written first, so it is counted as failed after being partly copied.'
+    };
+
+    function migrationEffect() {
+        var backend = document.getElementById('storage-backend').value;
+        if (backend === 'azure_keyvault') {
+            var mode = document.getElementById('azure-storage-mode');
+            backend += ':' + ((mode && mode.value) || 'secrets');
+        }
+        return MIGRATION_EFFECT[backend] || 'Copies each certificate in the source into the backend shown in Settings.';
+    }
+
     function showStorageMigrationModal() {
         // Create migration modal dynamically
         var modal = document.createElement('div');
@@ -3040,11 +3394,11 @@
             '<div class="relative top-20 mx-auto p-5 border w-96 shadow-lg rounded-md bg-surface">' +
             '<div class="mt-3">' +
             '<div class="flex items-center justify-between mb-4">' +
-            '<h3 id="storageMigrationModal-title" class="text-lg font-medium text-foreground">' +
-            '<i class="fas fa-exchange-alt mr-2"></i>Certificate Storage Migration' +
-            '</h3>' +
-            '<button type="button" id="storageMigCloseBtn" class="text-gray-400 hover:text-gray-600 dark:hover:text-gray-300">' +
-            '<i class="fas fa-times"></i>' +
+            '<h2 id="storageMigrationModal-title" class="text-lg font-medium text-foreground">' +
+            '<i aria-hidden="true" class="fas fa-exchange-alt mr-2"></i>Certificate Storage Migration' +
+            '</h2>' +
+            '<button type="button" id="storageMigCloseBtn" aria-label="Close" class="text-muted hover:text-gray-600 dark:hover:text-gray-300">' +
+            '<i aria-hidden="true" class="fas fa-times"></i>' +
             '</button>' +
             '</div>' +
             '<div class="mb-4">' +
@@ -3057,24 +3411,34 @@
             '<option value="">Choose source backend...</option>' +
             '<option value="local_filesystem">Local filesystem</option>' +
             '</select>' +
+            '<p id="storageMigSame" class="hidden mt-2 text-sm text-label" role="status">' +
+            'This source is the backend in use, as saved. If Settings still shows that same location, ' +
+            'there is nothing to copy: each certificate would be written onto itself and counted as migrated.' +
+            '</p>' +
+            // What POST /api/storage/migrate does: migrate_certificates reads
+            // each certificate the source lists and gives it to the target's
+            // store_certificate, going on after a failure and counting it. The
+            // source is only read; nothing is saved. What the target writes
+            // depends on it, and the dialog says it for the one the form shows.
             '<div class="mt-3 p-3 bg-warning-surface border border-warning-line rounded-md">' +
             '<div class="flex">' +
-            '<i class="fas fa-exclamation-triangle text-yellow-400 mt-0.5 mr-2"></i>' +
+            '<i class="fas fa-exclamation-triangle text-warning-fg mt-0.5 mr-2" aria-hidden="true"></i>' +
             '<div class="text-sm text-warning-strong">' +
-            '<strong>Important:</strong> This operation will copy certificates to the new backend. ' +
-            'Original certificates will remain in the current location until manually removed.' +
+            migrationEffect() + ' ' +
+            'A certificate that cannot be copied is counted as failed in the result, and the migration goes on with the others. ' +
+            'The source keeps its copies until you remove them. ' +
+            'Nothing in Settings changes: CertMate keeps using the saved storage settings until you save them.' +
             '</div>' +
             '</div>' +
             '</div>' +
             '</div>' +
             '<div class="flex justify-end space-x-3">' +
-            '<button type="button" id="storageMigCancelBtn" ' +
-            'class="px-4 py-2 text-sm font-medium text-label bg-gray-100 dark:bg-gray-600 hover:bg-gray-200 dark:hover:bg-gray-700 rounded-md">' +
+            '<button type="button" id="storageMigCancelBtn" class="btn btn-secondary">' +
             'Cancel' +
             '</button>' +
-            '<button type="button" id="storageMigStartBtn" ' +
-            'class="px-4 py-2 text-sm font-medium text-white bg-blue-600 hover:bg-blue-700 rounded-md">' +
-            '<i class="fas fa-play mr-1"></i>Start Migration' +
+            // Amber, like the button that opened this: it is the risky step.
+            '<button type="button" id="storageMigStartBtn" class="btn btn-warning">' +
+            '<i aria-hidden="true" class="fas fa-play mr-1"></i>Start Migration' +
             '</button>' +
             '</div>' +
             '</div>' +
@@ -3095,6 +3459,16 @@
         document.getElementById('storageMigCloseBtn').addEventListener('click', closeStorageMigrationModal);
         document.getElementById('storageMigCancelBtn').addEventListener('click', closeStorageMigrationModal);
         document.getElementById('storageMigStartBtn').addEventListener('click', performStorageMigration);
+        // Only the source's type is sent, and the server reads a source of
+        // the type in use from the saved settings: it is the saved location.
+        // The target is the form. If the form still shows that location, the
+        // server writes each certificate onto itself and counts it migrated;
+        // it does not refuse. The page cannot always tell (a retyped secret,
+        // a directory written another way), so the note says what decides.
+        sourceSelect.addEventListener('change', function () {
+            var inUse = savedStorageConfig.backend || 'local_filesystem';
+            document.getElementById('storageMigSame').classList.toggle('hidden', sourceSelect.value !== inUse);
+        });
 
         // Escape key handler
         modal._escHandler = function (e) {
@@ -3313,7 +3687,7 @@
 
     function refreshUserList() {
         var userListDiv = document.getElementById('userList');
-        userListDiv.innerHTML = '<div class="text-center py-4 text-muted text-sm"><i class="fas fa-spinner fa-spin mr-2"></i> Loading users...</div>';
+        userListDiv.innerHTML = '<div class="text-center py-4 text-muted text-sm"><i aria-hidden="true" class="fas fa-spinner fa-spin mr-2"></i> Loading users...</div>';
 
         // Timeout after 15 seconds to prevent infinite loading
         var controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
@@ -3334,7 +3708,7 @@
                 var users = data.users || {};
 
                 if (Object.keys(users).length === 0) {
-                    userListDiv.innerHTML = '<div class="text-center py-4 text-muted text-sm"><i class="fas fa-users mr-2"></i> No users configured. Add a user above to enable local authentication.</div>';
+                    userListDiv.innerHTML = '<div class="text-center py-4 text-muted text-sm"><i aria-hidden="true" class="fas fa-users mr-2"></i> No users configured. Add a user above to enable local authentication.</div>';
                     return;
                 }
 
@@ -3370,64 +3744,82 @@
                         roleControl =
                             '<select data-action="change-role" data-username="' + escapeHtml(username) + '" data-current="' + escapeHtml(userInfo.role || '') + '"' +
                             ' class="text-xs px-2 py-0.5 rounded-full border-0 cursor-pointer ' + roleColor + ' focus:ring-2 focus:ring-blue-500 outline-none"' +
-                            ' title="Change role">' + roleOptions + '</select>';
+                            ' title="Change role" aria-label="Role of ' + escapeHtml(username) + '">' + roleOptions + '</select>';
                     }
 
-                    var emailHtml = userInfo.email ? '<span class="mr-3"><i class="fas fa-envelope mr-1"></i>' + escapeHtml(userInfo.email) + '</span>' : '';
+                    var emailHtml = userInfo.email ? '<span class="mr-3"><i aria-hidden="true" class="fas fa-envelope mr-1"></i>' + escapeHtml(userInfo.email) + '</span>' : '';
 
                     // SSO accounts are managed by the external IdP — badge them
                     // so admins can tell them apart from local credentials.
                     var ssoBadge = isSso
                         ? '<span class="text-xs px-2 py-0.5 rounded-full bg-indigo-100 text-indigo-800 dark:bg-indigo-900/30 dark:text-indigo-300"' +
                           ' title="Single sign-on account' + (userInfo.oidc_issuer ? ' (' + escapeHtml(userInfo.oidc_issuer) + ')' : '') + '">' +
-                          '<i class="fas fa-id-badge mr-1"></i>SSO</span>'
+                          '<i aria-hidden="true" class="fas fa-id-badge mr-1"></i>SSO</span>'
                         : '';
+
+                    // Each button is named for what it does and to whom: the
+                    // glyph alone was its name, and every row had the same four
+                    // (P16). The title stays for the pointer.
+                    var who = escapeHtml(username);
+                    var rowButton = 'type="button" class="p-2 inline-flex items-center justify-center min-w-11 min-h-11 sm:min-w-9 sm:min-h-9 rounded ';
 
                     // Disable/enable toggle — hidden for the sole admin (cannot
                     // be locked out).
                     var toggleBtn = isSoleAdmin ? '' :
-                        '<button data-action="toggle-user" data-username="' + escapeHtml(username) + '" data-enable="' + (userInfo.enabled === false) + '"' +
-                        ' class="p-2 text-muted hover:text-gray-700 dark:hover:text-gray-200"' +
-                        ' title="' + (userInfo.enabled !== false ? 'Disable user' : 'Enable user') + '">' +
-                        '<i class="fas fa-' + (userInfo.enabled !== false ? 'ban' : 'check') + '"></i>' +
+                        '<button ' + rowButton + 'text-muted hover:text-gray-700 dark:hover:text-gray-200" data-action="toggle-user" data-username="' + who + '" data-enable="' + (userInfo.enabled === false) + '"' +
+                        ' title="' + (userInfo.enabled !== false ? 'Disable user' : 'Enable user') + '"' +
+                        ' aria-label="' + (userInfo.enabled !== false ? 'Disable ' : 'Enable ') + who + '">' +
+                        '<i class="fas fa-' + (userInfo.enabled !== false ? 'ban' : 'check') + '" aria-hidden="true"></i>' +
                         '</button>';
 
                     // Password reset — not applicable to SSO accounts (no local
                     // password to set).
                     var resetBtn = isSso ? '' :
-                        '<button data-action="reset-password" data-username="' + escapeHtml(username) + '"' +
-                        ' class="p-2 text-muted hover:text-gray-700 dark:hover:text-gray-200"' +
-                        ' title="Reset password">' +
-                        '<i class="fas fa-key"></i>' +
+                        '<button ' + rowButton + 'text-muted hover:text-gray-700 dark:hover:text-gray-200" data-action="reset-password" data-username="' + who + '"' +
+                        ' title="Reset password" aria-label="Reset password of ' + who + '">' +
+                        '<i class="fas fa-key" aria-hidden="true"></i>' +
+                        '</button>';
+
+                    // Email — what an SSO login links an existing account by.
+                    var emailBtn =
+                        '<button ' + rowButton + 'text-muted hover:text-gray-700 dark:hover:text-gray-200" data-action="edit-email" data-username="' + who + '"' +
+                        ' data-email="' + escapeHtml(userInfo.email || '') + '"' +
+                        ' title="' + (userInfo.email ? 'Change email' : 'Set email') + '"' +
+                        ' aria-label="' + (userInfo.email ? 'Change email of ' : 'Set email of ') + who + '">' +
+                        '<i class="fas fa-envelope" aria-hidden="true"></i>' +
                         '</button>';
 
                     // Delete — hidden for the sole admin.
                     var deleteBtn = isSoleAdmin ? '' :
-                        '<button data-action="delete-user" data-username="' + escapeHtml(username) + '"' +
-                        ' class="p-2 text-red-500 hover:text-red-700 dark:text-red-400 dark:hover:text-red-300"' +
-                        ' title="Delete user">' +
-                        '<i class="fas fa-trash"></i>' +
+                        '<button ' + rowButton + 'text-red-500 hover:text-red-700 dark:text-red-400 dark:hover:text-red-300" data-action="delete-user" data-username="' + who + '"' +
+                        ' title="Delete user" aria-label="Delete ' + who + '">' +
+                        '<i class="fas fa-trash" aria-hidden="true"></i>' +
                         '</button>';
 
+                    // The row wraps: on a phone the actions take a line of
+                    // their own under the user instead of running past the
+                    // edge of the list (P12).
                     html +=
-                        '<div class="flex items-center justify-between p-3 bg-gray-50 dark:bg-gray-700/50 rounded-lg">' +
-                        '<div class="flex items-center space-x-3">' +
-                        '<i class="fas fa-user-circle text-2xl text-gray-400 dark:text-gray-500"></i>' +
-                        '<div>' +
-                        '<div class="flex items-center space-x-2">' +
-                        '<span class="font-medium text-foreground">' + escapeHtml(username) + '</span>' +
+                        '<div class="flex flex-wrap items-center justify-between gap-x-3 gap-y-1 p-3 bg-gray-50 dark:bg-gray-700/50 rounded-lg">' +
+                        '<div class="flex items-center space-x-3 min-w-0">' +
+                        '<i class="fas fa-user-circle text-2xl text-gray-400 dark:text-gray-500" aria-hidden="true"></i>' +
+                        '<div class="min-w-0">' +
+                        '<div class="flex flex-wrap items-center gap-2">' +
+                        '<span class="font-medium text-foreground min-w-0 [overflow-wrap:anywhere]">' + escapeHtml(username) + '</span>' +
                         roleControl +
                         ssoBadge +
-                        '<i class="fas fa-circle text-xs ' + statusColor + '" title="' + (userInfo.enabled !== false ? 'Active' : 'Disabled') + '"></i>' +
+                        '<i class="fas fa-circle text-xs ' + statusColor + '" title="' + (userInfo.enabled !== false ? 'Active' : 'Disabled') + '" aria-hidden="true"></i>' +
+                        '<span class="sr-only">' + (userInfo.enabled !== false ? 'Active' : 'Disabled') + '</span>' +
                         '</div>' +
-                        '<div class="text-xs text-muted">' +
+                        '<div class="text-xs text-muted break-words">' +
                         emailHtml +
-                        '<span><i class="fas fa-clock mr-1"></i>Last login: ' + escapeHtml(lastLogin) + '</span>' +
+                        '<span><i class="fas fa-clock mr-1" aria-hidden="true"></i>Last login: ' + escapeHtml(lastLogin) + '</span>' +
                         '</div>' +
                         '</div>' +
                         '</div>' +
-                        '<div class="flex items-center space-x-2">' +
+                        '<div class="flex items-center justify-end gap-1 w-full sm:w-auto">' +
                         toggleBtn +
+                        emailBtn +
                         resetBtn +
                         deleteBtn +
                         '</div>' +
@@ -3443,6 +3835,7 @@
                         switch (btn.dataset.action) {
                             case 'toggle-user': toggleUserStatus(user, btn.dataset.enable === 'true'); break;
                             case 'reset-password': resetUserPassword(user); break;
+                            case 'edit-email': editUserEmail(user, btn.dataset.email); break;
                             case 'delete-user': deleteUser(user); break;
                         }
                     });
@@ -3462,7 +3855,7 @@
                 var msg = error.name === 'AbortError'
                     ? 'User list request timed out. Click Refresh to retry.'
                     : 'Failed to load users. Click Refresh to retry.';
-                userListDiv.innerHTML = '<div class="text-center py-4 text-red-500 text-sm"><i class="fas fa-exclamation-triangle mr-2"></i> ' + msg + '</div>';
+                userListDiv.innerHTML = '<div class="text-center py-4 text-red-500 text-sm"><i aria-hidden="true" class="fas fa-exclamation-triangle mr-2"></i> ' + msg + '</div>';
             });
     }
 
@@ -3470,7 +3863,7 @@
         if (newRole === currentRole) return;
 
         CertMate.confirm(
-            'Change role of \'' + escapeHtml(username) + '\' from ' + escapeHtml(currentRole) + ' to ' + escapeHtml(newRole) + '?',
+            'Change role of \'' + username + '\' from ' + currentRole + ' to ' + newRole + '?',
             'Change Role',
             { danger: false, confirmText: 'Change Role' }
         ).then(function (confirmed) {
@@ -3527,8 +3920,35 @@
             });
     }
 
+    function editUserEmail(username, current) {
+        CertMate.prompt('Email for \'' + username + '\':', 'Edit Email', current || '').then(function (email) {
+            email = (email || '').trim();
+            if (!email || email === current) return;
+
+            fetch('/api/users/' + encodeURIComponent(username), {
+                method: 'PUT',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ email: email })
+            })
+                .then(function (response) {
+                    return response.json().then(function (data) {
+                        if (response.ok) {
+                            showMessage('Email saved for \'' + username + '\'', 'success');
+                            refreshUserList();
+                        } else {
+                            showMessage(data.error || 'Failed to save email', 'error');
+                        }
+                    });
+                })
+                .catch(function (error) {
+                    console.error('Error saving email:', error);
+                    showMessage('Failed to save email', 'error');
+                });
+        });
+    }
+
     function resetUserPassword(username) {
-        CertMate.prompt('Enter new password for \'' + escapeHtml(username) + '\':', 'Reset Password').then(function (newPassword) {
+        CertMate.prompt('Enter new password for \'' + username + '\':', 'Reset Password', '', { inputType: 'password' }).then(function (newPassword) {
             if (!newPassword) return;
 
             fetch('/api/users/' + username, {
@@ -3555,7 +3975,7 @@
     }
 
     function deleteUser(username) {
-        CertMate.confirm('Are you sure you want to delete user \'' + escapeHtml(username) + '\'? This action cannot be undone.', 'Delete User').then(function (confirmed) {
+        CertMate.confirm('Are you sure you want to delete user \'' + username + '\'? This action cannot be undone.', 'Delete User').then(function (confirmed) {
             if (!confirmed) return;
 
             fetch('/api/users/' + username, {
@@ -3597,19 +4017,15 @@
         if (addModalEl) addModalEl.addEventListener('modal:close', closeAddAccountModal);
         var editModalEl = document.getElementById('editAccountModal');
         if (editModalEl) editModalEl.addEventListener('modal:close', closeEditAccountModal);
-        document.getElementById('caAccountModal').addEventListener('keydown', function (e) {
-            if (e.key === 'Enter' && e.target.tagName === 'INPUT') {
-                e.preventDefault();
-                saveCAAccount();
-            }
-        });
+        // The Enter-to-not-submit workaround is gone: the CA modal now lives
+        // outside #settingsForm (settings.html), so Enter in it no longer
+        // submits the page form.
 
         addDebugLog('DOM loaded, initializing settings page', 'info');
 
         // Add challenge type radio listeners
         document.querySelectorAll('input[name="challenge_type"]').forEach(function (radio) {
             radio.addEventListener('change', function () {
-                toggleChallengeType();
                 addDebugLog('Challenge type changed to: ' + this.value, 'info');
             });
         });
@@ -3625,11 +4041,17 @@
             });
         }
 
-        // Add radio button listeners
+        // Add radio button listeners. A tile picked with the pointer brings
+        // its section into view; arrow keys moving through the group do not,
+        // or each step would scroll the group away from the keyboard.
+        var dnsPickedByKey = false;
         document.querySelectorAll('input[name="dns_provider"]').forEach(function (radio) {
+            radio.addEventListener('keydown', function (e) { dnsPickedByKey = e.key.indexOf('Arrow') === 0; });
             radio.addEventListener('change', function () {
+                var reveal = !dnsPickedByKey;
+                dnsPickedByKey = false;
                 if (this.checked) {
-                    showDNSConfig(this.value);
+                    showDNSConfig(this.value, reveal);
                     addDebugLog('DNS provider changed to: ' + this.value, 'info');
                 }
             });
@@ -3651,17 +4073,41 @@
                 addDebugLog('Settings form submitted', 'info');
                 saveSettings();
             });
+            // One form holds the DNS, CA, General and Storage tabs. A field
+            // out of its limits on a tab that is not showing blocked the save
+            // with no word: the browser cannot show its message on a hidden
+            // field, so there was no request and no toast. The first invalid
+            // field of a press of Save is brought into view and named.
+            form.addEventListener('invalid', onSettingsFieldInvalid, true);
         }
 
-        // Backup list (delayed further)
-        setTimeout(function () { refreshBackupList(); }, 3000);
-
-        // User management (delayed further still)
-        setTimeout(function () {
+        // Users and backups load when their panel is first shown. They waited
+        // a fixed 4 and 3 seconds after the page, to spread the startup
+        // requests, so the Users tab showed local authentication as off and
+        // "Loading users..." for four seconds when /api/users answers in
+        // milliseconds (UX audit, 2026-11-17). Opening the tab is spread
+        // enough. Read from the panel itself (Alpine shows it), not from the
+        // URL, so the page opening on a tab and a click on one are the same.
+        loadWhenShown('settings-panel-users', function () {
             loadAuthConfig();
             refreshUserList();
-        }, 4000);
+        });
+        loadWhenShown('settings-panel-backup', refreshBackupList);
     });
+
+    // Run *load* once, the first time the panel *id* is on screen.
+    function loadWhenShown(id, load) {
+        var panel = document.getElementById(id);
+        if (!panel) return;
+        var observer = new MutationObserver(check);
+        function check() {
+            if (panel.offsetParent === null) return;
+            observer.disconnect();
+            load();
+        }
+        observer.observe(panel, { attributes: true, attributeFilter: ['style', 'class', 'x-cloak'] });
+        check();
+    }
 
     // =============================================
     // Cross-module bridge for extracted Alpine components
@@ -3691,7 +4137,6 @@
     window.applyPrivateCaPreset = applyPrivateCaPreset;
     window.testCAProvider = testCAProvider;
     window.toggleTokenVisibility = toggleTokenVisibility;
-    window.generateToken = generateToken;
     window.toggleStorageBackendConfig = toggleStorageBackendConfig;
     window.toggleAWSAuthMode = toggleAWSAuthMode;
     window.toggleS3AuthMode = toggleS3AuthMode;
@@ -3713,29 +4158,85 @@
     window.deleteBackup = deleteBackup;
     window.clearSettingsDebugConsole = clearSettingsDebugConsole;
     window.toggleSettingsDebugConsole = toggleSettingsDebugConsole;
-    window.toggleChallengeType = toggleChallengeType;
     window.toggleRoute53LegacyAuthMode = toggleRoute53LegacyAuthMode;
     window.toggleUserStatus = toggleUserStatus;
     window.resetUserPassword = resetUserPassword;
+    window.editUserEmail = editUserEmail;
     window.deleteUser = deleteUser;
     window.clearDeploymentCache = clearDeploymentCache;
     window.refreshCacheStats = refreshCacheStats;
+
+    // The form's `invalid` event, in the capture phase: the browser fires it
+    // once for each invalid field when Save is pressed, and the first one of
+    // that press is the one shown, in a toast naming the field and its tab.
+    // Whether the browser can show its own message is decided by the field,
+    // not its panel: a field on the showing tab can still be hidden, inside
+    // a provider block that is not selected. A field that can be shown keeps
+    // the browser's bubble. A hidden one gets preventDefault (otherwise the
+    // browser only logs that it cannot focus it); if its tab is hidden, the
+    // tab is opened the way the side menu opens one (the URL fragment, read
+    // by settingsTabs) and the field is focused once it shows.
+    var settingsInvalidShown = false;
+    function settingsFieldHidden(el) {
+        return el.offsetParent === null || el.getClientRects().length === 0;
+    }
+    function onSettingsFieldInvalid(event) {
+        var field = event.target;
+        if (settingsInvalidShown) {
+            event.preventDefault();
+            return;
+        }
+        settingsInvalidShown = true;
+        setTimeout(function () { settingsInvalidShown = false; }, 0);
+
+        var panel = field.closest('[id^="settings-panel-"]');
+        var tabId = panel ? panel.id.replace('settings-panel-', '') : '';
+        var tabButton = tabId ? document.getElementById('settings-tab-' + tabId) : null;
+        var tabLabel = (tabButton && tabButton.getAttribute('aria-label')) || tabId;
+        var label = field.id ? document.querySelector('label[for="' + field.id + '"]') : null;
+        var name = (label && label.textContent.trim()) || field.name || field.id;
+        // The limits are the reason only when the value is outside them; a
+        // step mismatch (7.5 in a whole-days field) keeps the browser's text.
+        var why = field.validationMessage;
+        if ((field.validity.rangeUnderflow || field.validity.rangeOverflow)
+                && field.min !== '' && field.max !== '') {
+            why = 'It must be between ' + field.min + ' and ' + field.max + '.';
+        }
+        var where = tabLabel ? tabLabel + ' tab, ' : '';
+        showMessage(where + name + ': ' + why + ' Nothing was saved.', 'error');
+
+        if (!settingsFieldHidden(field)) return;
+        event.preventDefault();
+        if (panel && settingsFieldHidden(panel)) {
+            location.hash = tabId;
+            var tries = 0;
+            (function focusWhenShown() {
+                if (!settingsFieldHidden(field)) {
+                    field.focus();
+                } else if (tries++ < 40) {
+                    setTimeout(focusWhenShown, 25);
+                }
+            })();
+        }
+    }
 
     // WAI-ARIA tabs: Left/Right/Home/End move between the settings tabs and
     // activate the focused one (automatic activation). Wired from settings.html
     // via @keydown on the [role=tablist]. Clicking the target button triggers
     // Alpine's `tab = t.id`, which also updates the roving tabindex reactively.
     function onSettingsTabKeydown(event) {
-        var keys = ['ArrowRight', 'ArrowLeft', 'Home', 'End'];
+        var keys = ['ArrowDown', 'ArrowUp', 'ArrowRight', 'ArrowLeft', 'Home', 'End'];
         if (keys.indexOf(event.key) === -1) return;
-        var tablist = event.currentTarget;
-        var tabs = Array.prototype.slice.call(tablist.querySelectorAll('[role="tab"]'));
+        // Every tab of the side menu, across its three tablists (#1423): only the selected
+        // tab is in the Tab order, so the arrows are how the other groups are reached.
+        var scope = event.currentTarget.closest('[data-settings-sections]') || event.currentTarget;
+        var tabs = Array.prototype.slice.call(scope.querySelectorAll('[role="tab"]'));
         if (!tabs.length) return;
         var current = tabs.indexOf(document.activeElement);
         if (current === -1) current = 0;
         var next = current;
-        if (event.key === 'ArrowRight') next = (current + 1) % tabs.length;
-        else if (event.key === 'ArrowLeft') next = (current - 1 + tabs.length) % tabs.length;
+        if (event.key === 'ArrowDown' || event.key === 'ArrowRight') next = (current + 1) % tabs.length;
+        else if (event.key === 'ArrowUp' || event.key === 'ArrowLeft') next = (current - 1 + tabs.length) % tabs.length;
         else if (event.key === 'Home') next = 0;
         else if (event.key === 'End') next = tabs.length - 1;
         event.preventDefault();
@@ -3748,7 +4249,7 @@
     // `data-input`): see CertMate.actions in certmate.js.
     CertMate.globalActions([
         'applyPrivateCaPreset', 'backfillAzureCertificateObjects', 'clearSettingsDebugConsole',
-        'createBackup', 'createUser', 'generateToken', 'openCAAccountModal',
+        'createBackup', 'createUser', 'openCAAccountModal',
         'refreshBackupList', 'refreshUserList', 'saveAccount', 'saveCAAccount',
         'saveEditAccount', 'selectCAAccountType', 'showAddAccountModal',
         'showStorageMigrationModal', 'testCAProvider', 'testStorageBackend',

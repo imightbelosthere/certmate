@@ -3,12 +3,15 @@ import re
 from functools import partial, wraps
 from pathlib import Path
 
-from flask import abort, request, jsonify
+from flask import abort, make_response, request, jsonify
 
-from modules.core.auth import not_for_domain_restricted_keys
+from modules.core.auth import EMAIL_TAKEN, not_for_domain_restricted_keys
 from modules.core.request_fields import json_booleans
 from modules.core.constants import iter_cert_domain_dirs
+from modules.core.utils import validate_email
 from modules.core.domain_entries import entry_domain
+from modules.core.dns_providers import refuses_a_taken_account, refuses_to_delete_an_account_in_use
+from modules.core import account_checks
 
 logger = logging.getLogger(__name__)
 
@@ -252,13 +255,42 @@ def _delete_ca_account(managers, settings_manager, audit_logger, settings,
                           'failure', error='settings write failed')
         return jsonify({'error': 'Failed to delete CA account'}), 500
     _audit_ca_account(audit_logger, 'delete_ca_account', provider, account_id, 'success')
+    account_checks.forget_account(settings_manager, 'ca', provider, account_id)
     return jsonify({'message': 'CA account deleted'})
 
 
-def _save_ca_account(settings_manager, audit_logger, accounts,
+def _user_write_refusal(msg, otherwise):
+    """The answer to a refused user create or update: 409 for a name or an
+    address another user holds (#1466), 404 for a user that is not there, and
+    *otherwise* for the rest. A helper so the two user routes do not grow the
+    budgeted complexity of register_settings_routes."""
+    if 'already exists' in msg.lower() or msg == EMAIL_TAKEN:
+        return jsonify({'error': msg}), 409
+    if 'not found' in msg.lower():
+        return jsonify({'error': msg}), 404
+    return jsonify({'error': msg}), otherwise
+
+
+def _email_or_refuse(email):
+    """The address as it will be stored, or the 400 that refuses it.
+
+    None passes through: the address is optional on create and absent on an
+    update that changes something else. So does the empty string, which is how
+    an update clears an address that was wrong. A helper rather than inline branches,
+    so the two user routes do not grow the budgeted complexity of
+    register_settings_routes.
+    """
+    if email is None or email == '':
+        return email
+    email_ok, email_err = validate_email(email)
+    if not email_ok:
+        abort(make_response(jsonify({'error': email_err}), 400))
+    return email.strip()
+
+
+def _save_ca_account(managers, settings_manager, audit_logger, accounts,
                      ca_manager, provider, account_id):
     from modules.core.settings import _strip_masked_values
-    from modules.core.utils import validate_email
 
     creating = account_id not in accounts
     if request.args.get('create') == '1' and not creating:
@@ -285,6 +317,11 @@ def _save_ca_account(settings_manager, audit_logger, accounts,
     valid, reason = ca_manager.validate_ca_configuration(provider, config)
     if not valid:
         return jsonify({'error': reason}), 400
+    # `?check=1` (#1511, P39): after every refusal above, so nothing goes out
+    # for a save that would be refused anyway.
+    checked, refusal = account_checks.check_before_save(managers, 'ca', provider, config)
+    if refusal is not None:
+        return refusal
 
     def save_account(s):
         _as_accounts(s, provider)[account_id] = config
@@ -296,7 +333,8 @@ def _save_ca_account(settings_manager, audit_logger, accounts,
         return jsonify({'error': 'Failed to save CA account'}), 500
     _audit_ca_account(audit_logger, operation, provider, account_id, 'success',
                       fields=submitted)
-    return jsonify({'message': 'CA account saved'})
+    account_checks.keep_after_save(managers, 'ca', provider, account_id, checked)
+    return jsonify({'message': 'CA account saved', **({'last_check': checked} if checked else {})})
 
 
 def _ca_provider_account(managers, settings_manager, audit_logger, provider, account_id):
@@ -312,7 +350,7 @@ def _ca_provider_account(managers, settings_manager, audit_logger, provider, acc
     if request.method == 'DELETE':
         return _delete_ca_account(managers, settings_manager, audit_logger,
                                   settings, accounts, provider, account_id)
-    return _save_ca_account(settings_manager, audit_logger, accounts,
+    return _save_ca_account(managers, settings_manager, audit_logger, accounts,
                             ca_manager, provider, account_id)
 
 
@@ -347,6 +385,14 @@ def _stamp_key_delivery_consent(deploy_manager, audit_logger, data):
     return dict(data, targets=targets), None
 
 
+def _test_failure(result):
+    """Why a hook test failed, in a line: the run's own error, or that the
+    hook is not in settings."""
+    if result.get('reason') == 'hook_missing_from_config':
+        return 'the hook is not in settings: save it, then test it'
+    return str(result.get('error') or 'the test did not pass')[:500]
+
+
 def _save_deploy_config(deploy_manager, audit_logger):
     """POST /api/deploy/config: confirm key delivery, validate, save, audit."""
     data, err = _stamp_key_delivery_consent(deploy_manager, audit_logger, request.json or {})
@@ -368,8 +414,13 @@ def _save_deploy_config(deploy_manager, audit_logger):
             )
         return jsonify({'message': 'Deploy configuration saved'})
     # Surface the specific reason (issue #102) so users see *why*
-    # a hook was rejected rather than a generic save failure.
-    return jsonify({'error': err or 'Invalid configuration or save failed'}), 400
+    # a hook was rejected rather than a generic save failure, and which hook
+    # and field it was, so the page can mark the field (#1511, P40).
+    refusal = {'error': err or 'Invalid configuration or save failed'}
+    refused = deploy_manager.refused_hook(data, err)
+    if refused:
+        refusal.update(refused)
+    return jsonify(refusal), 400
 
 
 def _register_target_preview_route(app, auth_manager, deploy_manager):
@@ -403,6 +454,24 @@ def _register_ca_account_route(app, auth_manager, managers, settings_manager, au
     def ca_provider_account(provider, account_id):
         return _ca_provider_account(managers, settings_manager, audit_logger,
                                     provider, account_id)
+
+    @app.route('/api/web/settings/ca-providers/<string:provider>/accounts/<string:account_id>/check',
+               methods=['POST'])
+    @auth_manager.require_role('admin')
+    def ca_provider_account_check(provider, account_id):
+        """Check a saved CA account: the directory issuance uses, and what it reads."""
+        config = account_checks.stored_ca_account(settings_manager.load_settings() or {},
+                                                  provider, account_id)
+        if config is None:
+            return jsonify({'error': 'CA account not found'}), 404
+        result = account_checks.run_and_keep(managers, 'ca', provider, account_id, config)
+        return jsonify({'provider': provider, 'account_id': account_id, 'last_check': result})
+
+    @app.route('/api/web/settings/ca-account-checks', methods=['GET'])
+    @auth_manager.require_role('admin')
+    def ca_account_checks():
+        """Every saved CA account with its last check."""
+        return jsonify(account_checks.ca_last_checks(managers))
 
 
 def register_settings_routes(app, managers, require_web_auth, auth_manager,
@@ -497,8 +566,9 @@ def register_settings_routes(app, managers, require_web_auth, auth_manager,
         Flask-RESTX Settings.post resource."""
         try:
             from modules.core.settings import (
-                validate_settings_post,
                 diff_settings_keys,
+                not_in_effect_after_write,
+                validate_settings_post,
             )
             data = request.json or {}
             # Load *before* validating: validate_settings_post uses the
@@ -571,7 +641,12 @@ def register_settings_routes(app, managers, require_web_auth, auth_manager,
                     user=current.get('username'),
                     ip_address=request.remote_addr,
                 )
-            return jsonify({'message': 'Settings updated'})
+            # What it set that something else decides instead (P19): the
+            # first-run wizard says so rather than "saved".
+            return jsonify({'message': 'Settings updated',
+                            'not_in_effect': not_in_effect_after_write(
+                                settings_manager, managers.get('dns'), filtered,
+                                ca_manager=managers.get('ca'))})
         except Exception as e:
             logger.error(f"Failed to update settings: {e}")
             return jsonify({'error': 'Failed to update settings'}), 500
@@ -611,8 +686,13 @@ def register_settings_routes(app, managers, require_web_auth, auth_manager,
                 'error': 'Password must be at least 12 characters and include a digit and a symbol'
             }), 400
 
+        # The address is optional, but one that is given is kept: OIDC links an
+        # existing account by it, so a value dropped here leaves the account
+        # unreachable for a login with JIT provisioning off.
+        email = _email_or_refuse(data.get('email') or None)
+
         bootstrap_admin = _is_bootstrap_admin(auth_manager, role)
-        success, msg = auth_manager.create_user(username, password, role)
+        success, msg = auth_manager.create_user(username, password, role, email=email)
         if success:
             if audit_logger:
                 actor = getattr(request, 'current_user', {}) or {}
@@ -626,9 +706,7 @@ def register_settings_routes(app, managers, require_web_auth, auth_manager,
             _close_setup_with(auth_manager, audit_logger, username, body,
                               bootstrap_admin)
             return jsonify(body), 201
-        if 'already exists' in msg.lower():
-            return jsonify({'error': msg}), 409
-        return jsonify({'error': msg}), 500
+        return _user_write_refusal(msg, 500)
 
     @app.route('/api/users/<string:username>', methods=['DELETE', 'PUT'])
     @app.route('/api/web/settings/users/<string:username>',
@@ -669,6 +747,8 @@ def register_settings_routes(app, managers, require_web_auth, auth_manager,
         if enabled is not None and not isinstance(enabled, bool):
             return jsonify({'error': 'enabled must be a boolean'}), 400
 
+        email = _email_or_refuse(email)
+
         # Mirror the create-user password policy on resets so a weakened
         # credential cannot be slipped in through the edit surface.
         if password is not None:
@@ -685,8 +765,12 @@ def register_settings_routes(app, managers, require_web_auth, auth_manager,
         old_users = auth_manager.list_users() or {}
         old_role = (old_users.get(username) or {}).get('role')
 
+        actor = getattr(request, 'current_user', {}) or {}
+        own_session = (request.cookies.get('certmate_session')
+                       if actor.get('username') == username else None)
         success, msg = auth_manager.update_user(
             username, role=role, password=password, email=email, enabled=enabled,
+            keep_session=own_session,
         )
         if success:
             if audit_logger and role is not None and old_role != role:
@@ -699,9 +783,7 @@ def register_settings_routes(app, managers, require_web_auth, auth_manager,
                     ip_address=request.remote_addr,
                 )
             return jsonify({'message': msg})
-        if 'not found' in msg.lower():
-            return jsonify({'error': msg}), 404
-        return jsonify({'error': msg}), 400
+        return _user_write_refusal(msg, 400)
 
     @app.route('/api/dns/<string:provider>/accounts', methods=['GET', 'POST'])
     # Its own endpoint name, not a shared one. This function serves three
@@ -713,10 +795,12 @@ def register_settings_routes(app, managers, require_web_auth, auth_manager,
                endpoint='api_dns_accounts_deprecated')
     @app.route('/api/web/settings/accounts', methods=['GET', 'POST'])
     @auth_manager.require_role('admin')
+    @refuses_a_taken_account(lambda: dns_manager)
+    @account_checks.checks_before_save('dns', lambda: managers, account_checks.dns_create_target)
     def api_dns_accounts(provider=None):
         """Route for getting or adding DNS provider accounts"""
         if request.method == 'GET':
-            accounts = dns_manager.list_accounts()
+            accounts = account_checks.answer_with_last_checks(managers, dns_manager.list_accounts())
             if provider:
                 # Filter by provider if specified in legacy URL
                 accounts = [a for a in accounts if a.get('provider') == provider]
@@ -732,7 +816,7 @@ def register_settings_routes(app, managers, require_web_auth, auth_manager,
             if not name or not req_provider:
                 return jsonify({'error': 'Account name and provider required'}), 400
 
-            if dns_manager.add_account(name, req_provider, config):
+            if dns_manager.add_account(name, req_provider, config, refuse_taken=True):
                 # Honour the operator's explicit "set as default" choice on
                 # create, mirroring the update path — the flag the UI sends was
                 # previously dropped here.
@@ -786,6 +870,7 @@ def register_settings_routes(app, managers, require_web_auth, auth_manager,
     @app.route('/api/web/settings/accounts/<string:account_id>',
                methods=['DELETE', 'PUT'])
     @auth_manager.require_role('admin')
+    @refuses_to_delete_an_account_in_use(lambda: managers)
     def api_dns_account_detail(account_id, provider=None):
         """Route for updating or deleting a DNS provider account"""
         provider = _provider_of_account(dns_manager, account_id, provider)
@@ -1041,13 +1126,18 @@ def register_settings_routes(app, managers, require_web_auth, auth_manager,
                 # We audit the *attempt* (success or failure of the dry-run)
                 # because the test path executes the hook command end-to-end
                 # against a test domain — admins need a trail of who poked
-                # what, even on a successful no-op test.
+                # what, even on a successful no-op test. The status is the
+                # outcome: it was `success` for a test that exited 1 and for a
+                # hook that was not in settings at all (#1511, P41).
+                passed = bool(result.get('success'))
                 audit_logger.log_deploy_hook_changed(
                     scope=domain,
                     hook_id=hook_id,
                     operation='test',
                     user=actor.get('username'),
                     ip_address=request.remote_addr,
+                    status='success' if passed else 'failure',
+                    error=None if passed else _test_failure(result),
                 )
             # A hook that does not exist is a 404. A hook that ran is a 200 whether it passed or
             # not: the run record carries `success` and `error`, and its `error` key is there

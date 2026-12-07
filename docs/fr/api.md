@@ -120,6 +120,9 @@ Crée un nouveau certificat client.
     "country": "CH",
     "state": "Switzerland",
     "cert_usage": "api-mtls",
+    "key_type": "rsa",
+    "key_size": 2048,
+    "elliptic_curve": null,
     "key_usage": [
       "digitalSignature",
       "keyEncipherment"
@@ -131,6 +134,7 @@ Crée un nouveau certificat client.
     "expires_at": "2027-10-03T09:14:02.481222Z",
     "days_valid": 365,
     "serial_number": "106344602611902843865865504921679461731856720169",
+    "subject_alt_names": [],
     "renewal_enabled": true,
     "renewal_threshold_days": 30,
     "csr_required": false,
@@ -186,6 +190,9 @@ Liste tous les certificats clients avec filtrage optionnel.
       "country": "CH",
       "state": "Switzerland",
       "cert_usage": "api-mtls",
+      "key_type": "rsa",
+      "key_size": 2048,
+      "elliptic_curve": null,
       "key_usage": [
         "digitalSignature",
         "keyEncipherment"
@@ -197,6 +204,7 @@ Liste tous les certificats clients avec filtrage optionnel.
       "expires_at": "2028-09-03T02:00:11.904134Z",
       "days_valid": 365,
       "serial_number": "38880296300846741349714468885652733141547560996",
+      "subject_alt_names": [],
       "renewal_enabled": true,
       "renewal_threshold_days": 30,
       "csr_required": false,
@@ -217,6 +225,9 @@ Liste tous les certificats clients avec filtrage optionnel.
       "country": "CH",
       "state": "Switzerland",
       "cert_usage": "api-mtls",
+      "key_type": "rsa",
+      "key_size": 2048,
+      "elliptic_curve": null,
       "key_usage": [
         "digitalSignature",
         "keyEncipherment"
@@ -228,6 +239,7 @@ Liste tous les certificats clients avec filtrage optionnel.
       "expires_at": "2027-10-03T09:14:02.481222Z",
       "days_valid": 365,
       "serial_number": "106344602611902843865865504921679461731856720169",
+      "subject_alt_names": [],
       "renewal_enabled": false,
       "renewal_threshold_days": 30,
       "csr_required": false,
@@ -250,6 +262,9 @@ Liste tous les certificats clients avec filtrage optionnel.
       "country": "CH",
       "state": "Switzerland",
       "cert_usage": "vpn",
+      "key_type": "rsa",
+      "key_size": 2048,
+      "elliptic_curve": null,
       "key_usage": [
         "digitalSignature",
         "keyEncipherment"
@@ -261,6 +276,7 @@ Liste tous les certificats clients avec filtrage optionnel.
       "expires_at": "2027-08-12T15:41:27.118350Z",
       "days_valid": 365,
       "serial_number": "571206345791062948120556172980012647738192614",
+      "subject_alt_names": [],
       "renewal_enabled": true,
       "renewal_threshold_days": 30,
       "csr_required": false,
@@ -316,6 +332,9 @@ Récupère les métadonnées complètes d'un certificat.
   "country": "CH",
   "state": "Switzerland",
   "cert_usage": "api-mtls",
+  "key_type": "rsa",
+  "key_size": 2048,
+  "elliptic_curve": null,
   "key_usage": [
     "digitalSignature",
     "keyEncipherment"
@@ -327,6 +346,7 @@ Récupère les métadonnées complètes d'un certificat.
   "expires_at": "2027-10-03T09:14:02.481222Z",
   "days_valid": 365,
   "serial_number": "106344602611902843865865504921679461731856720169",
+  "subject_alt_names": [],
   "renewal_enabled": false,
   "renewal_threshold_days": 30,
   "csr_required": false,
@@ -444,6 +464,9 @@ Renouvelle un certificat (même CN, nouveau numéro de série).
     "country": "CH",
     "state": "Switzerland",
     "cert_usage": "api-mtls",
+    "key_type": "rsa",
+    "key_size": 2048,
+    "elliptic_curve": null,
     "key_usage": [
       "digitalSignature",
       "keyEncipherment"
@@ -455,6 +478,7 @@ Renouvelle un certificat (même CN, nouveau numéro de série).
     "expires_at": "2028-09-03T02:00:11.904134Z",
     "days_valid": 365,
     "serial_number": "38880296300846741349714468885652733141547560996",
+    "subject_alt_names": [],
     "renewal_enabled": true,
     "renewal_threshold_days": 30,
     "csr_required": false,

@@ -17,7 +17,10 @@
 
     var ROLE_LEVELS = { viewer: 0, operator: 1, admin: 2 };
     var records = [];
-    var currentRole = 'viewer';
+    // The session's role as the page was served (inventory.html), so the first
+    // list already has the buttons it will keep: drawn without them and again
+    // with them once /api/auth/me answered, the columns moved under the eye.
+    var currentRole = ((document.getElementById('inventoryApp') || {}).dataset || {}).role || 'viewer';
 
     function el(id) { return document.getElementById(id); }
 
@@ -67,47 +70,60 @@
         return (ROLE_LEVELS[currentRole] || 0) >= (ROLE_LEVELS[name] || 0);
     }
 
-    function statusBadge(status, days) {
+    // The pill's colour is the renewal state, in the dashboard's words on
+    // hover (P25): Overdue red, Due amber, Valid green. It is the status pill
+    // of the server and client lists (#1511, P68), with the dashboard's icon
+    // for each state.
+    function statusBadge(status, days, unknownTitle) {
         var map = {
-            expired: ['bg-red-100 text-red-700 dark:bg-red-900/40 dark:text-red-300', 'Expired'],
-            critical: ['bg-orange-100 text-orange-700 dark:bg-orange-900/40 dark:text-orange-300', days + 'd'],
-            warning: ['bg-amber-100 text-amber-700 dark:bg-amber-900/40 dark:text-amber-300', days + 'd'],
-            ok: ['bg-green-100 text-green-700 dark:bg-green-900/40 dark:text-green-300', days + 'd'],
-            unknown: ['bg-gray-100 text-gray-600 dark:bg-gray-700 dark:text-gray-300', '—']
+            expired: ['danger', 'fa-times-circle', 'Expired', 'Expired'],
+            critical: ['danger', 'fa-circle-exclamation', days + 'd', 'Renewal overdue'],
+            warning: ['warning', 'fa-exclamation-triangle', days + 'd', 'Renewal due'],
+            ok: ['success', 'fa-check-circle', days + 'd', 'Valid: renewal not due yet'],
+            // No expiry date that could be read: one word, not a minus and a dash.
+            unknown: ['neutral', 'fa-question-circle', 'Unknown', unknownTitle || 'No expiry date is known for this certificate']
         };
         var m = map[status] || map.unknown;
-        return '<span class="inline-block px-2 py-0.5 rounded-full text-xs font-medium ' + m[0] + '">' + escapeHtml(m[1]) + '</span>';
+        return CertMate.statusBadge(m[0], m[1], m[2], m[3]);
     }
 
     // Only a verified answer is shown as good or revoked; everything else is
     // grey with the reason on hover, so "could not check" never reads as fine.
+    // The same status pill as the expiry above it (#1511, P68): the cell held
+    // the new pill and an older one in another green.
     function revocationBadge(rev) {
         if (!rev || !rev.status) { return ''; }
+        // [tone, icon, label, title]
         var map = {
-            revoked: ['bg-red-100 text-red-700 dark:bg-red-900/40 dark:text-red-300', 'Revoked',
+            revoked: ['danger', 'fa-ban', 'Revoked',
                 'Revoked' + (rev.revoked_at ? ' on ' + rev.revoked_at : '') + (rev.reason ? ' (' + rev.reason + ')' : '')
                 + (rev.method ? ' — ' + rev.method.toUpperCase() : '')],
-            good: ['bg-green-100 text-green-700 dark:bg-green-900/40 dark:text-green-300', 'Not revoked',
+            good: ['success', 'fa-check-circle', 'Not revoked',
                 'Not revoked — verified ' + (rev.method || '').toUpperCase() + ' answer, ' + (rev.checked_at || '')],
-            unknown: ['bg-gray-100 text-gray-600 dark:bg-gray-700 dark:text-gray-300', 'Revocation unknown',
+            unknown: ['neutral', 'fa-question-circle', 'Revocation unknown',
                 rev.error || 'The responder does not know this certificate'],
             // "not checked" was wrong: `unavailable` is what the checker
             // returns when it DID ask and got nothing it could trust — an
             // unreachable responder, a signature that did not verify, a
             // stale response. Saying it was not checked hides a failure
             // behind a shrug. The reason is in the tooltip either way.
-            unavailable: ['bg-gray-100 text-gray-600 dark:bg-gray-700 dark:text-gray-300', 'Revocation unverified',
+            unavailable: ['neutral', 'fa-circle-exclamation', 'Revocation unverified',
                 rev.error || 'No verified answer could be obtained'],
             // revocation.py returns five statuses. This map had four, so a
             // self-signed certificate fell through `map[rev.status]` and the
             // cell rendered empty — indistinguishable from "never checked".
-            not_applicable: ['bg-gray-100 text-gray-600 dark:bg-gray-700 dark:text-gray-300', 'Self-signed',
+            not_applicable: ['neutral', 'fa-minus', 'Self-signed',
                 'Self-signed, so there is no issuer that could revoke it']
         };
         var m = map[rev.status];
         if (!m) { return ''; }
-        return '<span class="inline-block mt-1 px-2 py-0.5 rounded-full text-xs whitespace-nowrap ' + m[0] + '" title="'
-            + escapeHtml(m[2]) + '">' + escapeHtml(m[1]) + '</span>';
+        return CertMate.statusBadge(m[0], m[1], m[2], m[3]);
+    }
+
+    // The markup around a piece, or nothing when the piece is empty: a row with
+    // no revocation answer drew an empty line under its expiry.
+    function wrapped(html, open, close) {
+        return html ? open + html + close : '';
     }
 
     function sourceBadge(source, managed) {
@@ -134,15 +150,20 @@
     function subjectCell(r) {
         var sans = (r.san_dns || []).slice(0, 3).join(', ');
         var extra = (r.san_dns || []).length > 3 ? ' +' + ((r.san_dns.length) - 3) : '';
-        var cn = r.subject_cn || '(no CN)';
+        // certbot's certificates carry their names in the SAN only: name them by the first one.
+        var cn = r.subject_cn || (r.san_dns || [])[0] || r.managed_domain || '(no name)';
         var s = '<div class="font-medium text-foreground">' + escapeHtml(cn);
         // Replaced on every endpoint it was seen on (#1044): kept in the history, and said so.
         if (r.superseded) {
             s += ' <span class="inline-block px-1.5 py-0.5 rounded text-xs bg-surface-2 text-muted" '
-                + 'title="Every endpoint this was seen on has since been seen serving a different certificate">superseded</span>';
+                + 'title="A newer certificate replaced it: every endpoint it was seen on now serves another, or CertMate renewed it">superseded</span>';
         }
         s += '</div>';
-        if (sans) { s += '<div class="text-xs text-muted truncate max-w-xs">' + escapeHtml(sans) + escapeHtml(extra) + '</div>'; }
+        // Below md the subject is the only column: the names fill the cell
+        // and take no width of their own (w-0 min-w-full), so a long list of
+        // them is cut with an ellipsis instead of widening the table past a
+        // 360 px screen.
+        if (sans) { s += '<div class="text-xs text-muted truncate max-w-xs max-md:w-0 max-md:min-w-full">' + escapeHtml(sans) + escapeHtml(extra) + '</div>'; }
         return s;
     }
 
@@ -178,24 +199,65 @@
                 + 'data-click="InventoryPage.adoptFromEl" data-pass="el" '
                 + 'class="px-2 py-1 text-xs bg-surface-2 text-primary rounded hover:bg-gray-200 dark:hover:bg-gray-600 transition" '
                 + 'title="Take over issuance/renewal of this certificate">'
-                + '<i class="fas fa-hand-holding-medical mr-1"></i>Adopt</button>';
+                + '<i aria-hidden="true" class="fas fa-hand-holding-medical mr-1"></i>Adopt</button>';
         }
-        // Forget removes the inventory row (#634). Offered for managed records
-        // too: the certificate itself is untouched, so the only consequence is
-        // that CertMate stops listing this observation.
+        // Forget removes the inventory row (#634). A managed row whose domain
+        // CertMate still holds a certificate for has none: that record comes
+        // back only at startup or on the next issuance or renewal, so a
+        // forgotten one left Managed short of the certificates (P48). A
+        // managed row whose certificate was deleted keeps Forget, or nothing
+        // in the page could remove it: 'managed' never goes back to false.
+        // Until the certificate list is known, managed rows show none.
+        if (r.managed && (heldDomains === null || !r.managed_domain || heldDomains[r.managed_domain])) {
+            return html;
+        }
         html += '<button type="button" data-fp="' + fp + '" '
             + 'data-click="InventoryPage.forgetFromEl" data-pass="el" '
             + 'class="ml-1 px-2 py-1 text-xs bg-surface-2 text-muted rounded hover:bg-gray-200 dark:hover:bg-gray-600 transition" '
             + 'title="Remove this certificate from the inventory">'
-            + '<i class="fas fa-eraser mr-1"></i>Forget</button>';
+            + '<i aria-hidden="true" class="fas fa-eraser mr-1"></i>Forget</button>';
         return html;
     }
 
-    function passesFilters(r) {
-        var group = el('invGroup').value;
-        var source = el('invSource').value;
-        var expiry = el('invExpiry').value;
-        var q = el('invSearch').value.trim().toLowerCase();
+    function issuerText(r) {
+        return r.issuer_cn || r.issuer || '—';
+    }
+
+    // Below md the row is the subject cell alone, and this is what the other
+    // columns say, under the subject: the expiry with its date, the issuer,
+    // the source and the actions. The seven columns were 911 px wide on a
+    // 390 px phone, so all a person saw was the names (P11).
+    function phoneSummary(r) {
+        var date = (r.not_after || '').slice(0, 10);
+        var actions = actionsCell(r);
+        return '<div class="md:hidden mt-1 space-y-1">'
+            + '<div class="flex flex-wrap items-center gap-x-2 gap-y-1">'
+                + statusBadge(r.expiry_status, r.days_until_expiry)
+                + (date ? '<span class="text-xs text-muted">' + escapeHtml(date) + '</span>' : '')
+                + sourceBadge(r.source, r.managed)
+                + revocationBadge(r.revocation)
+            + '</div>'
+            + '<div class="text-xs text-muted break-words">' + escapeHtml(issuerText(r)) + '</div>'
+            + (actions ? '<div class="pt-1">' + actions + '</div>' : '')
+            + '</div>';
+    }
+
+    // The filters as the controls hold them.
+    function currentFilters() {
+        return {
+            group: el('invGroup').value,
+            source: el('invSource').value,
+            expiry: el('invExpiry').value,
+            q: el('invSearch').value.trim().toLowerCase()
+        };
+    }
+
+    // One test for the list and for the summary cards (P09): a card counts the
+    // records that pass the filter it applies when clicked, so its number and
+    // the rows it shows cannot disagree.
+    function passesFilters(r, f) {
+        f = f || currentFilters();
+        var group = f.group, source = f.source, expiry = f.expiry, q = f.q;
         if (group && r.group !== group) { return false; }
         if (source && r.source !== source) { return false; }
         if (expiry === 'revoked') {
@@ -281,7 +343,8 @@
 
     function render() {
         var body = el('inventoryBody');
-        var rows = applySort(records.filter(passesFilters));
+        var rows = applySort(records.filter(function (r) { return passesFilters(r); }));
+        el('inventoryHead').classList.remove('invisible');
         el('invCount').textContent = rows.length + ' of ' + records.length
             + (hiddenSuperseded ? ' · ' + hiddenSuperseded + ' superseded hidden' : '');
         if (!rows.length) {
@@ -295,14 +358,14 @@
         }
         body.innerHTML = rows.map(function (r) {
             return '<tr class="hover:bg-hover">'
-                + '<td class="px-4 py-2">' + subjectCell(r) + '</td>'
-                + '<td class="px-4 py-2 text-xs text-muted">' + escapeHtml(r.issuer_cn || r.issuer || '—') + '</td>'
-                + '<td class="px-4 py-2">' + statusBadge(r.expiry_status, r.days_until_expiry)
-                    + '<div>' + revocationBadge(r.revocation) + '</div></td>'
-                + '<td class="px-4 py-2 text-xs">' + keyLabel(r.key) + '</td>'
-                + '<td class="px-4 py-2">' + sourceBadge(r.source, r.managed) + '</td>'
-                + '<td class="px-4 py-2">' + endpointsCell(r) + '</td>'
-                + '<td class="px-4 py-2 text-right">' + actionsCell(r) + '</td>'
+                + '<td class="px-4 py-2">' + subjectCell(r) + phoneSummary(r) + '</td>'
+                + '<td class="px-4 py-2 text-xs text-muted hidden md:table-cell">' + escapeHtml(issuerText(r)) + '</td>'
+                + '<td class="px-4 py-2 hidden md:table-cell">' + statusBadge(r.expiry_status, r.days_until_expiry)
+                    + wrapped(revocationBadge(r.revocation), '<div class="mt-1">', '</div>') + '</td>'
+                + '<td class="px-4 py-2 text-xs hidden md:table-cell">' + keyLabel(r.key) + '</td>'
+                + '<td class="px-4 py-2 hidden md:table-cell">' + sourceBadge(r.source, r.managed) + '</td>'
+                + '<td class="px-4 py-2 hidden md:table-cell">' + endpointsCell(r) + '</td>'
+                + '<td class="px-4 py-2 text-right hidden md:table-cell">' + actionsCell(r) + '</td>'
                 + '</tr>';
         }).join('');
     }
@@ -333,7 +396,7 @@
                     { method: 'POST', headers: API_HEADERS, credentials: 'same-origin' })
                     .then(function (r) { return r.json().then(function (j) { return { ok: r.ok, j: j }; }); })
                     .then(function (res) {
-                        if (res.ok) { load(); }
+                        if (res.ok) { load(true); }
                         else { window.alert('Adoption failed: ' + (res.j.error || 'unknown error')); }
                     });
             })
@@ -344,48 +407,115 @@
         // Removing an inventory row is not the same as stopping discovery, and
         // the difference is the whole of #634: say it in the confirmation so an
         // operator does not delete the same row after every scan.
+        //
+        // Asked in the page's own dialog, not window.confirm (P48). Forget is on
+        // discovered rows and on managed rows whose certificate CertMate no
+        // longer holds; what brings one back is a sweep or a CT-log poll that
+        // finds it again, whatever made it look there: an endpoint, a watched
+        // domain, or the managed names it includes.
         var name = label || fingerprint;
-        if (!window.confirm(
-            'Remove "' + name + '" from the inventory?\n\n'
-            + 'The certificate itself is not touched — CertMate only forgets '
-            + 'that it observed it.\n\n'
-            + 'If this domain is still in the discovery configuration it will '
-            + 'be recorded again on the next scan. Remove it there first to '
-            + 'stop looking at it.')) { return; }
+        CertMate.confirm(
+            'Remove "' + name + '" from the inventory? The certificate itself is not touched: '
+            + 'CertMate only forgets that it saw it. A later discovery sweep or CT-log poll that '
+            + 'finds it again records it again; to stop that, first change the Discovery '
+            + 'configuration so it no longer looks there.',
+            'Forget certificate', { confirmText: 'Forget' }
+        ).then(function (confirmed) {
+            if (!confirmed) { return; }
+            fetch('/api/inventory/' + encodeURIComponent(fingerprint),
+                { method: 'DELETE', headers: API_HEADERS, credentials: 'same-origin' })
+                .then(function (r) { return r.json().then(function (j) { return { ok: r.ok, j: j }; }); })
+                .then(function (res) {
+                    if (res.ok) { load(); }
+                    else { CertMate.toast('Could not remove it: ' + (res.j.error || 'unknown error'), 'error'); }
+                })
+                .catch(function (err) { CertMate.toast('Could not remove it (' + err + ').', 'error'); });
+        });
+    }
 
-        fetch('/api/inventory/' + encodeURIComponent(fingerprint),
-            { method: 'DELETE', headers: API_HEADERS, credentials: 'same-origin' })
-            .then(function (r) { return r.json().then(function (j) { return { ok: r.ok, j: j }; }); })
-            .then(function (res) {
-                if (res.ok) { load(); }
-                else { window.alert('Could not remove it: ' + (res.j.error || 'unknown error')); }
+    // A card's filter: its group and expiry, nothing else.
+    function cardFilters(card) {
+        return {
+            group: card.getAttribute('data-card-group') || '',
+            source: '',
+            expiry: card.getAttribute('data-card-expiry') || '',
+            q: ''
+        };
+    }
+
+    function cardCount(card) {
+        var f = cardFilters(card);
+        return records.filter(function (r) { return passesFilters(r, f); }).length;
+    }
+
+    // Every card is counted from the list the page holds, with the filter its
+    // click applies. They were the API summary's calendar buckets (expired,
+    // within 7 / 30 / 90 days), which the pills and the filter do not use.
+    function setSummary() {
+        var count = {};
+        document.querySelectorAll('#summaryCards [data-card-expiry]').forEach(function (card) {
+            var value = card.querySelector('[id]');
+            if (value) { count[value.id] = cardCount(card); }
+        });
+        setCount('sumTotal', count.sumTotal);
+        setCount('sumIssued', count.sumIssued);
+        setCount('sumDiscovered', count.sumDiscovered);
+        setCount('sumExpired', count.sumExpired);
+        setCount('sumOverdue', count.sumOverdue);
+        setCount('sumDue', count.sumDue);
+        setCount('sumValid', count.sumValid);
+        setCount('sumRevoked', count.sumRevoked);
+    }
+
+    // A click on a card shows what it counts: its filter, and the others cleared.
+    function showCard(card) {
+        if (!card) { return; }
+        var f = cardFilters(card);
+        el('invGroup').value = f.group;
+        el('invSource').value = f.source;
+        el('invExpiry').value = f.expiry;
+        el('invSearch').value = f.q;
+        render();
+    }
+
+    // The domains CertMate holds a certificate for, as {domain: true}, or null
+    // while unknown (the request failed).
+    var heldDomains = null;
+    // The request for them, which always settles (a failure leaves null).
+    // Fetched when the page opens and again after an action that can change
+    // what CertMate holds (adopt, scan); the Superseded toggle reuses it.
+    var heldRequest = null;
+
+    function loadHeldDomains() {
+        return fetch('/api/certificates', { headers: API_HEADERS, credentials: 'same-origin' })
+            .then(function (r) { return r.ok ? r.json() : Promise.reject(r.status); })
+            .then(function (list) {
+                var held = {};
+                (Array.isArray(list) ? list : []).forEach(function (c) {
+                    if (c && c.exists && c.domain) held[c.domain] = true;
+                });
+                heldDomains = held;
             })
-            .catch(function (err) { window.alert('Could not remove it (' + err + ').'); });
+            .catch(function () { heldDomains = null; /* unknown: managed rows keep no Forget */ });
     }
 
-    function setSummary(s) {
-        s = s || {};
-        var ex = s.expiry || {};
-        setCount('sumTotal', s.total);
-        setCount('sumIssued', s.issued);
-        setCount('sumDiscovered', s.discovered);
-        setCount('sumExpired', ex.expired);
-        setCount('sum7', ex['7']);
-        setCount('sum30', ex['30']);
-        setCount('sum90', ex['90']);
-        setCount('sumRevoked', (s.revocation || {}).revoked);
-    }
-
-    function load() {
+    function load(refreshHeld) {
         // Superseded certificates are left out by the server unless asked for, so the summary cards
         // describe what the list shows; the API itself returns them, marked, by default.
         var url = '/api/inventory' + (showSuperseded() ? '' : '?include_superseded=false');
-        fetch(url, { headers: API_HEADERS, credentials: 'same-origin' })
+        var inventory = fetch(url, { headers: API_HEADERS, credentials: 'same-origin' });
+        if (!heldRequest || refreshHeld === true) { heldRequest = loadHeldDomains(); }
+        var held = heldRequest;
+        // The rows are drawn once, when both answers are in: drawn before the
+        // certificate list, a managed row whose certificate was deleted gained
+        // its Forget button afterwards and every column after it moved.
+        inventory
             .then(function (r) { return r.ok ? r.json() : Promise.reject(r.status); })
+            .then(function (data) { return held.then(function () { return data; }); })
             .then(function (data) {
                 records = data.certificates || [];
                 hiddenSuperseded = showSuperseded() ? 0 : ((data.summary || {}).superseded || 0);
-                setSummary(data.summary);
+                setSummary();
                 render();
             })
             .catch(function (err) {
@@ -398,7 +528,7 @@
     // of showing a number nobody stated.
     function registrationExpiryCell(r) {
         if (r.status === 'ok') {
-            return statusBadge(r.expiry_status, r.days_until_expiry)
+            return statusBadge(r.expiry_status, r.days_until_expiry, 'No expiry date is known for this registration')
                 + ' <span class="text-xs text-muted">' + escapeHtml((r.expires_at || '').slice(0, 10)) + '</span>';
         }
         var words = {
@@ -413,7 +543,48 @@
             + '" title="' + escapeHtml(words[1]) + '">' + escapeHtml(words[0]) + '</span>';
     }
 
+    // A domain check (registrations, health) is drawn on or off by the
+    // template (inventory_page); `data-check-when` parts follow the state, and
+    // a check that is off loads nothing.
+    function checkOn(panelId) {
+        var panel = el(panelId);
+        return !!panel && panel.getAttribute('data-check-on') === 'true';
+    }
+
+    function showCheck(panelId, on) {
+        var panel = el(panelId);
+        if (!panel) { return; }
+        panel.setAttribute('data-check-on', on ? 'true' : 'false');
+        panel.querySelectorAll('[data-check-when]').forEach(function (part) {
+            part.classList.toggle('hidden', (part.getAttribute('data-check-when') === 'on') !== on);
+        });
+    }
+
+    // The rows in the table, or, when there are none, a sentence in place of
+    // the table: outside its scroll box, so a phone shows it whole.
+    function fillCheck(name, rowsHtml, sentence, failed) {
+        el(name + 'Body').innerHTML = rowsHtml || '';
+        el(name + 'Table').classList.toggle('hidden', !rowsHtml);
+        var note = el(name + 'Note');
+        note.classList.toggle('hidden', !!rowsHtml);
+        note.textContent = sentence || '';
+        note.classList.toggle('text-danger-fg', !!failed);
+        note.classList.toggle('text-muted', !failed);
+    }
+
+    // Where both checks take their names from, for the sentence that says
+    // there is nothing to check.
+    var CHECK_SOURCES = 'The check takes them from the certificates CertMate holds, '
+        + 'from the inventory when it is included, and from the extra domains in the Discovery configuration.';
+
+    // With no row: a scan that has names to check has not run yet, or there
+    // is nothing for any scan to check (summary.tracked is 0).
+    function emptyCheckSentence(tracked, notYet, nothing) {
+        return tracked === 0 ? nothing + ' ' + CHECK_SOURCES : notYet;
+    }
+
     function loadRegistrations() {
+        if (!checkOn('registrationsPanel')) { return; }
         fetch('/api/inventory/domains', { headers: API_HEADERS, credentials: 'same-origin' })
             .then(function (r) { return r.ok ? r.json() : Promise.reject(r.status); })
             .then(function (data) {
@@ -426,11 +597,12 @@
                 setCount('regNotPublished', (s.by_status || {}).not_published);
                 el('regCount').textContent = rows.length ? rows.length + ' domains' : '';
                 if (!rows.length) {
-                    el('registrationsBody').innerHTML = '<tr><td colspan="4" class="px-4 py-6 text-center text-muted">'
-                        + 'No domain registrations checked yet. Enable the check in Discovery configuration, then Scan now.</td></tr>';
+                    fillCheck('registrations', '', emptyCheckSentence(s.tracked,
+                        'No domain registrations checked yet: the next scan checks them.',
+                        'Nothing to check: there is no domain to track.'));
                     return;
                 }
-                el('registrationsBody').innerHTML = rows.map(function (r) {
+                fillCheck('registrations', rows.map(function (r) {
                     return '<tr class="hover:bg-hover">'
                         + '<td class="px-4 py-2 font-medium text-foreground">' + escapeHtml(r.domain) + '</td>'
                         + '<td class="px-4 py-2">' + registrationExpiryCell(r) + '</td>'
@@ -438,10 +610,10 @@
                         + '<td class="px-4 py-2 text-xs text-muted" title="Checked ' + escapeHtml(r.checked_at || '') + '">'
                         + escapeHtml((r.source || '—').toUpperCase()) + '</td>'
                         + '</tr>';
-                }).join('');
+                }).join(''));
             })
             .catch(function (err) {
-                el('registrationsBody').innerHTML = '<tr><td colspan="4" class="px-4 py-6 text-center text-red-500">Failed to load domain registrations (' + escapeHtml(err) + ').</td></tr>';
+                fillCheck('registrations', '', 'Failed to load domain registrations (' + err + ').', true);
             });
     }
 
@@ -463,22 +635,25 @@
     }
 
     function loadDomainHealth() {
+        if (!checkOn('domainHealthPanel')) { return; }
         fetch('/api/inventory/health', { headers: API_HEADERS, credentials: 'same-origin' })
             .then(function (r) { return r.ok ? r.json() : Promise.reject(r.status); })
             .then(function (data) {
                 var rows = data.names || [];
-                var by = (data.summary || {}).by_status || {};
+                var summary = data.summary || {};
+                var by = summary.by_status || {};
                 setCount('healthFailing', by.failing);
                 setCount('healthWarning', by.warning);
                 setCount('healthUnknown', by.unknown);
                 setCount('healthOk', by.ok);
                 el('healthCount').textContent = rows.length ? rows.length + ' names' : '';
                 if (!rows.length) {
-                    el('domainHealthBody').innerHTML = '<tr><td colspan="9" class="px-4 py-6 text-center text-muted">'
-                        + 'No names checked yet. Enable Domain health in Discovery configuration, then Scan now.</td></tr>';
+                    fillCheck('domainHealth', '', emptyCheckSentence(summary.tracked,
+                        'No names checked yet: the next scan checks them.',
+                        'Nothing to check: there is no name to track.'));
                     return;
                 }
-                el('domainHealthBody').innerHTML = rows.map(function (r) {
+                fillCheck('domainHealth', rows.map(function (r) {
                     var c = r.checks || {};
                     return '<tr class="hover:bg-hover">'
                         + '<td class="px-4 py-2 font-medium text-foreground" title="Checked '
@@ -492,16 +667,21 @@
                         + '<td class="px-4 py-2">' + healthChip(c.disclosure) + '</td>'
                         + '<td class="px-4 py-2">' + healthChip(c.weak_tls) + '</td>'
                         + '</tr>';
-                }).join('');
+                }).join(''));
             })
             .catch(function (err) {
-                el('domainHealthBody').innerHTML = '<tr><td colspan="9" class="px-4 py-6 text-center text-red-500">Failed to load domain health (' + escapeHtml(err) + ').</td></tr>';
+                fillCheck('domainHealth', '', 'Failed to load domain health (' + err + ').', true);
             });
     }
 
     function loadCryptoSummary() {
         // The readiness cards describe what the list shows: they leave out superseded certificates too.
         var url = '/api/inventory/crypto-report' + (showSuperseded() ? '' : '?include_superseded=false');
+        // The CSV, the JSON and the printable report count what the cards count.
+        var csv = el('cryptoCsv'), json = el('cryptoJson'), page = el('cryptoReport');
+        if (csv) { csv.href = '/api/inventory/crypto-report?format=csv' + (showSuperseded() ? '' : '&include_superseded=false'); }
+        if (json) { json.href = url; }
+        if (page) { page.href = '/inventory/crypto-report' + (showSuperseded() ? '?include_superseded=true' : ''); }
         fetch(url, { headers: API_HEADERS, credentials: 'same-origin' })
             .then(function (r) { return r.ok ? r.json() : Promise.reject(r.status); })
             .then(function (rep) {
@@ -590,6 +770,12 @@
             .then(function (res) {
                 msg.textContent = res.ok ? 'Saved.' : ('Error: ' + (res.j.error || 'failed'));
                 msg.className = 'text-xs mr-auto ' + (res.ok ? 'text-green-600' : 'text-red-500');
+                if (!res.ok) { return; }
+                // A check turned on or off here opens or folds its section now.
+                showCheck('registrationsPanel', body.domain_registration.enabled);
+                showCheck('domainHealthPanel', body.domain_health.enabled);
+                loadRegistrations();
+                loadDomainHealth();
             })
             .catch(function () { msg.textContent = 'Save failed.'; msg.className = 'text-xs mr-auto text-red-500'; });
     }
@@ -599,7 +785,7 @@
         var msg = el('scanMsg');
         var original = btn.innerHTML;
         btn.disabled = true;
-        btn.innerHTML = '<i class="fas fa-spinner fa-spin mr-1"></i>Scanning…';
+        btn.innerHTML = '<i aria-hidden="true" class="fas fa-spinner fa-spin mr-1"></i>Scanning…';
         if (msg) { msg.textContent = ''; msg.className = 'text-xs text-muted'; }
         fetch('/api/inventory/scan', { method: 'POST', headers: API_HEADERS, credentials: 'same-origin' })
             .then(function (r) {
@@ -611,7 +797,7 @@
                                      function () { return { ok: r.ok, status: r.status, body: {} }; });
             })
             .then(function (res) {
-                if (res.ok) { load(); loadRegistrations(); loadDomainHealth(); return; }
+                if (res.ok) { load(true); loadRegistrations(); loadDomainHealth(); return; }
                 if (!msg) { return; }
                 msg.textContent = res.status === 409
                     ? (res.body.error || 'A scan is already running.')
@@ -628,14 +814,17 @@
         fetch('/api/auth/me', { credentials: 'same-origin' })
             .then(function (r) { return r.ok ? r.json() : null; })
             .then(function (me) {
+                var served = currentRole;
                 currentRole = (me && (me.role || (me.user && me.user.role))) || 'viewer';
-                if (roleAtLeast('admin')) {
-                    el('configPanel').classList.remove('hidden');
-                    el('scanNowBtn').classList.remove('hidden');
-                    loadConfig();
-                }
-                // Re-render so operator+ get the Adopt buttons now the role is known.
-                if (records.length) { render(); }
+                // The template already drew both for an admin (inventory.html);
+                // this is the check, and it hides as well as shows.
+                var admin = roleAtLeast('admin');
+                el('configPanel').classList.toggle('hidden', !admin);
+                el('scanNowBtn').classList.toggle('hidden', !admin);
+                if (admin) { loadConfig(); }
+                // Re-render only when the answer differs from the role the page
+                // was served with: the Adopt and Forget buttons follow it.
+                if (records.length && currentRole !== served) { render(); }
             })
             .catch(function () { /* stay read-only */ });
     }
@@ -657,6 +846,19 @@
         forget(fp, match && match.subject_cn);
     }
 
+    // "Turn on in Discovery configuration" on a check that is off: the
+    // configuration opened at that check's switch. Saving it is still the
+    // admin's step.
+    function openConfig(fieldId) {
+        var details = el('configPanel') && el('configPanel').querySelector('details');
+        if (details) { details.open = true; }
+        var field = el(fieldId);
+        if (field) {
+            field.scrollIntoView({ block: 'center' });
+            field.focus();
+        }
+    }
+
     // The one control that changes what both the list and the readiness cards describe.
     function toggleSuperseded() {
         load();
@@ -665,7 +867,7 @@
 
     window.InventoryPage = {
         load: load, render: render, saveConfig: saveConfig, toggleSuperseded: toggleSuperseded,
-        sortBy: sortBy,
+        sortBy: sortBy, openConfig: openConfig, showCard: showCard,
         runScan: runScan, adopt: adopt, adoptFromEl: adoptFromEl,
         forget: forget, forgetFromEl: forgetFromEl
     };
@@ -680,8 +882,8 @@
     // What the page's controls may ask for by name (`data-click`, `data-change`,
     // `data-input`): see CertMate.actions in certmate.js.
     CertMate.globalActions([
-        'InventoryPage.adoptFromEl', 'InventoryPage.forgetFromEl', 'InventoryPage.load',
-        'InventoryPage.render', 'InventoryPage.runScan', 'InventoryPage.saveConfig',
+        'InventoryPage.adoptFromEl', 'InventoryPage.forgetFromEl', 'InventoryPage.load', 'InventoryPage.openConfig',
+        'InventoryPage.render', 'InventoryPage.runScan', 'InventoryPage.saveConfig', 'InventoryPage.showCard',
         'InventoryPage.sortBy', 'InventoryPage.toggleSuperseded'
     ]);
 }());

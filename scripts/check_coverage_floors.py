@@ -46,6 +46,8 @@ FLOORS = {
     # 100% measured (#1127); 95 leaves the point of headroom the rule above asks for.
     'modules/api/timestamps.py': 95,
     'modules/api/resources.py': 100,
+    # ACME server administration (#476): 100% when it arrived.
+    'modules/api/resources_acme.py': 95,
     'modules/api/resources_backup.py': 65,
     'modules/api/resources_ca.py': 85,
     'modules/api/resources_cache.py': 80,
@@ -77,6 +79,8 @@ FLOORS = {
     'modules/api/resources_storage.py': 70,
     'modules/api/tls_probe.py': 50,
     'modules/web/__init__.py': 100,
+    # The ACME server's routes (#476): 99% when they arrived.
+    'modules/web/acme_routes.py': 95,
     'modules/web/auth_routes.py': 60,
     'modules/web/backup_cache_routes.py': 100,
     'modules/web/cert_routes.py': 55,
@@ -112,6 +116,21 @@ FLOORS = {
     # climb; never lower one to make a red build pass.
     'modules/core/__init__.py': 95,
     # 98% measured (#395): pure functions and one file rewrite.
+    # The ACME server (#476), measured when it arrived: jws 89%, nonces 100%,
+    # problems 94%, server 95%, store 95%. What is left is the handling of
+    # inputs josepy refuses before these checks see them.
+    # The ACME root and its leaves: 91.1% when it arrived.
+    # The last credential check of a CA or DNS account (#1511, P39): 90%
+    # measured by tests/test_accounts_carry_their_last_check.py and
+    # tests/test_account_checks_say_only_what_they_proved.py alone.
+    'modules/core/account_checks.py': 90,
+    'modules/core/acme_ca.py': 90,
+    'modules/core/acme_jws.py': 85,
+    'modules/core/acme_nonces.py': 95,
+    'modules/core/acme_problems.py': 90,
+    'modules/core/acme_server.py': 95,
+    'modules/core/acme_store.py': 95,
+    'modules/core/acme_validation.py': 90,
     'modules/core/acme_profiles.py': 95,
     # 94.2% measured; the module is small, pure apart from one HTTP
     # method, and its transport is injected — so there is no reason
@@ -126,6 +145,18 @@ FLOORS = {
     'modules/core/audit_verify.py': 75,
     'modules/core/auth.py': 85,
     'modules/core/ca_manager.py': 70,
+    # 100 from a measured 100% (#1463): the health port, served by a real
+    # server on a free port in the tests, idle client included.
+    'modules/core/health_server.py': 100,
+    # 95 from a measured 96% (#1463): the request count and the stall rule,
+    # on a fake clock; the two lines left are a malformed environment value.
+    'modules/core/request_progress.py': 95,
+    # 90 from a measured 91% (#1461): the masking pass over certbot's logs,
+    # run against logs the real certbot wrote.
+    'modules/core/certbot_logs.py': 90,
+    # 90 from a measured 90% (2026-11-17): the certificates CertMate holds,
+    # recorded in the inventory from disk.
+    'modules/core/inventory_held.py': 90,
     'modules/core/cache.py': 60,
     'modules/core/caa.py': 95,
     'modules/core/cert_adopt.py': 95,
@@ -150,11 +181,15 @@ FLOORS = {
     'modules/core/deployer.py': 85,
     'modules/core/digest.py': 85,
     'modules/core/azure_dns_hook.py': 90,
+    'modules/core/powerdns_dns_hook.py': 90,
     'modules/core/dns_alias_hook.py': 65,
     # The one home for what a settings['domains'] entry is. High on
     # purpose: it is four small pure functions with no I/O, and every
     # other module now trusts them to decide what a domain entry means.
     'modules/core/domain_entries.py': 95,
+    # 95 from a measured 100%: which providers can issue here is two pure
+    # functions and a cache, and its tests drive every branch.
+    'modules/core/dns_availability.py': 95,
     'modules/core/dns_providers.py': 85,
     'modules/core/dns_strategies.py': 80,
     'modules/core/dns_zone_discovery.py': 95,
@@ -187,11 +222,15 @@ FLOORS = {
     # expiry timestamp that the registration check writes in ISO form.
     'modules/core/expiry_watch.py': 90,
     'modules/core/http_errors.py': 95,
+    'modules/core/failure_hints.py': 95,
     'modules/core/file_operations.py': 80,
     'modules/core/key_formats.py': 95,
     'modules/core/inventory_sources.py': 95,
     'modules/core/inventory_view.py': 95,
     'modules/core/issuance_readiness.py': 95,
+    # 96% measured (#1317); what is left is apply() repairing a settings document whose
+    # providers are not dicts, and the line after a valid nested object.
+    'modules/core/managed_configuration.py': 95,
     'modules/core/metrics.py': 70,
     'modules/core/notifier.py': 90,
     'modules/core/ocsp_crl.py': 85,

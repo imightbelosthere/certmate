@@ -17,7 +17,7 @@ from functools import wraps
 from flask import jsonify, request
 from datetime import datetime, timezone
 from .structured_logging import scrub_log_value
-from .utils import utc_now
+from .utils import is_ip_identifier, utc_now
 
 try:
     import bcrypt
@@ -26,6 +26,9 @@ except ImportError:
     BCRYPT_AVAILABLE = False
 
 logger = logging.getLogger(__name__)
+
+# The refusal of an address another user holds (#1466); the routes answer 409.
+EMAIL_TAKEN = 'Email address already in use by another user'
 
 ROLE_HIERARCHY = {'viewer': 0, 'operator': 1, 'admin': 2}
 
@@ -62,28 +65,38 @@ def _warn_once_about_last_used(error):
 # was there during the setup window, which is why it is recorded and reviewed.
 SETUP_USERNAME = 'setup_user'
 
-# What setup mode refuses outright, even to its anonymous admin (#999 follow-
-# up). Setup mode exists so a fresh instance can be bootstrapped, and it
-# serves every caller as admin until a credential exists. These are the
-# requests that turn "anyone who can reach the instance" into lasting damage:
-# running a command on the host, carrying away private keys, or planting a
-# command that outlives setup. Restoring and uploading a backup stay allowed:
-# restoring onto a fresh host is the documented recovery path, and it happens
-# in setup mode. (method, path pattern)
-_SETUP_REFUSED = tuple((method, re.compile(pattern)) for method, pattern in (
-    ('POST', r'^/api/deploy/(config|test/[^/]+)$'),
-    ('POST', r'^/api/certificates/[^/]+/deploy$'),
-    ('GET', r'^/api/certificates/[^/]+/download(/[^/]+)?$'),
-    ('POST', r'^/api/web/certificates/download/batch$'),
-    ('GET', r'^/api/client-certs/[^/]+/download/(key|pfx)$'),
-    ('POST', r'^/api/(web/)?backups/create$'),
-    ('GET', r'^/api/backups/download/'),
+# What setup mode lets its anonymous admin do. Setup mode exists so a fresh
+# instance can be bootstrapped, and it serves every caller as admin until a
+# credential exists. The first caller can always take the instance by creating
+# the first admin, and the operator finds out, because setup is then over. The
+# danger is what does not end setup: a change that stays behind, unseen, once
+# the operator has made the first admin. A list of refused writes (#999 follow-
+# up) kept missing some: restoring an archive planted deploy hooks and an admin
+# API key that outlived setup; a storage migration copied every private key to
+# a directory or a backend the caller chose; OIDC and DNS settings could name a
+# file or a variable for a secret, to be sent to a server the caller chose.
+#
+# So every write is refused except the two the first-run screen makes
+# (templates/setup.html): creating the first admin, and enabling local sign-in.
+# Restoring onto a new instance is done after that, signed in (docs/backup.md).
+# Reads stay open, except those that carry key material. (method, path pattern)
+_SETUP_WRITES_ALLOWED = tuple((method, re.compile(pattern)) for method, pattern in (
+    ('POST', r'^/api/(web/settings/)?users$'),
+    ('POST', r'^/api/auth/config$'),
 ))
+_SETUP_READS_REFUSED = tuple(re.compile(pattern) for pattern in (
+    r'^/api/certificates/[^/]+/download(/[^/]+)?$',
+    r'^/api/client-certs/[^/]+/download/(key|pfx)$',
+    r'^/api/backups/download/',
+))
+_READ_METHODS = frozenset({'GET', 'HEAD', 'OPTIONS'})
 
 
 def _refused_in_setup(method, path):
     """Is this request one setup mode refuses even to its anonymous admin?"""
-    return any(method == m and pattern.match(path) for m, pattern in _SETUP_REFUSED)
+    if method in _READ_METHODS:
+        return any(pattern.match(path) for pattern in _SETUP_READS_REFUSED)
+    return not any(method == m and pattern.match(path) for m, pattern in _SETUP_WRITES_ALLOWED)
 
 # Distinct from None/False so the operator-bearer-token detection can be
 # memoised (env/file are fixed for the process lifetime) without a False
@@ -221,6 +234,26 @@ def not_for_domain_restricted_keys(audit_logger, resource_type, what):
             return fn(*args, **kwargs)
         return wrapped
     return decorator
+
+
+# What a name is made of: labels, and a leading "*." for a wildcard. Wider than
+# validate_domain on purpose (underscores, one label), since it only has to keep
+# out what is not a name at all: a URL, a path, a list, white space inside.
+_BARE_NAME_RE = re.compile(r'(?:\*\.)?[a-z0-9_.-]+')
+
+
+def _is_bare_name(name):
+    """Whether *name* (lower case, stripped) is a name and nothing around it."""
+    return _BARE_NAME_RE.fullmatch(name) is not None
+
+
+class _UsersUnchanged(Exception):
+    """Raised inside a users update to refuse it: the write is not made, and
+    *message* is the caller's answer."""
+
+    def __init__(self, message):
+        super().__init__(message)
+        self.message = message
 
 
 class AuthManager:
@@ -365,16 +398,30 @@ class AuthManager:
         settings = self.settings_manager.load_settings()
         return settings.get('users', {})
     
-    def _save_users(self, users):
-        """Save users to settings.
+    def _change_users(self, change):
+        """Read, check and write the users in one locked settings update (#1544).
 
-        Uses settings_manager.update so the read-modify-write happens
-        under the settings lock — two concurrent admin requests creating
-        different users no longer race and lose one of them.
+        *change* receives the users as they are on disk, under the settings
+        lock, and either changes them in place and returns None, or returns
+        the reason it refuses, in which case nothing is written. Reading
+        outside the lock and writing the whole map back inside it, as
+        _save_users did, let two requests that read before either wrote each
+        write their own snapshot: two creates both answered success and one
+        user was gone, and the checks done before the write (a name taken, an
+        address in use, the last admin) saw a state that was no longer true.
+
+        Returns ``(saved, refusal)``.
         """
         def _mutate(settings):
+            users = settings.get('users') or {}
+            refusal = change(users)
+            if refusal:
+                raise _UsersUnchanged(refusal)
             settings['users'] = users
-        return self.settings_manager.update(_mutate, "user_management")
+        try:
+            return self.settings_manager.update(_mutate, "user_management"), None
+        except _UsersUnchanged as refused:
+            return False, refused.message
 
     # --- Scoped API Key management ---
 
@@ -451,8 +498,19 @@ class AuthManager:
         # `lstrip('*.')` stripped a character SET, collapsing "*.example.com"
         # to "example.com", so an apex-scoped key could mint the wildcard
         # cert — a scope-boundary privilege escalation.)
-        if d.startswith('*.'):
+        # An address is no subdomain of anything: "*.0.0.5" must not take
+        # 10.0.0.5 for one. A stored pattern is a DNS name with a letter TLD,
+        # so none matches an address today; this keeps that true for a
+        # settings file edited by hand, now that an external certificate
+        # can carry addresses as names (#1538).
+        if d.startswith('*.') or is_ip_identifier(d):
             return any(pattern.strip().lower() == d for pattern in allowed_domains)
+        # Only a bare name is compared by its ending. Anything else is not the
+        # name a certificate is issued for: validate_domain takes a URL and
+        # keeps its host, so "https://other.example/x.example.com" ends like a
+        # name in scope and is issued as other.example.
+        if not _is_bare_name(d):
+            return False
         for pattern in allowed_domains:
             p = pattern.strip().lower()
             if p.startswith('*.'):
@@ -914,6 +972,23 @@ class AuthManager:
             logger.error(f"Error authenticating API token: {e}")
             return None
 
+    @staticmethod
+    def _same_email(a, b):
+        """Whether two addresses are one, compared as SSO compares them."""
+        def norm(value):
+            return value.strip().lower() if isinstance(value, str) else ''
+        return norm(a) == norm(b)
+
+    @staticmethod
+    def _email_taken(users, email, username):
+        """True when another user than *username* holds *email*, compared the
+        way SSO links by email (OIDCManager._find_by_email): without case and
+        surrounding spaces (#1466)."""
+        target = (email or '').strip().lower() if isinstance(email, str) else ''
+        return bool(target) and any(
+            name != username and (data.get('email') or '').strip().lower() == target
+            for name, data in users.items())
+
     def create_user(self, username, password, role='operator', email=None):
         """Create a new user"""
         try:
@@ -921,78 +996,104 @@ class AuthManager:
             if err:
                 return False, err
 
-            users = self._get_users()
-
-            if username in users:
-                return False, "User already exists"
-
-            normalized = self._normalize_role(role)
-            users[username] = {
+            # Hashed before the lock: it is slow on purpose and does not
+            # depend on the users, so no other write waits for it.
+            record = {
                 'password_hash': self._hash_password(password),
-                'role': normalized,
+                'role': self._normalize_role(role),
                 'email': email,
                 'created_at': utc_now().isoformat(),
                 'last_login': None,
                 'enabled': True
             }
-            
-            if self._save_users(users):
+
+            def change(users):
+                if username in users:
+                    return "User already exists"
+                if self._email_taken(users, email, username):
+                    return EMAIL_TAKEN
+                users[username] = record
+                return None
+
+            saved, refusal = self._change_users(change)
+            if refusal:
+                return False, refusal
+            if saved:
                 logger.info(f"User '{username}' created successfully")
                 return True, "User created successfully"
             return False, "Failed to save user"
         except (OSError, ValueError, KeyError) as e:
             logger.error(f"Error creating user: {e}")
             return False, "An internal error occurred"
-    
-    def update_user(self, username, password=None, role=None, email=None, enabled=None):
+
+    def update_user(self, username, password=None, role=None, email=None, enabled=None,
+                    keep_session=None):
         """Update an existing user"""
         try:
-            users = self._get_users()
-            
-            if username not in users:
-                return False, "User not found"
+            # Hashed before the lock, as in create_user.
+            password_hash = self._hash_password(password) if password else None
+            before = {}
 
-            user = users[username]
-            original_role = self._normalize_role(user.get('role', 'operator'))
+            def change(users):
+                if username not in users:
+                    return "User not found"
 
-            # SSO-managed accounts authenticate against the IdP and carry an
-            # empty password_hash on purpose. Refuse to set a local password so
-            # the row can never silently fall back to password login.
-            if password and user.get('oidc_subject'):
-                return False, "Cannot set a password for an SSO-managed user"
+                user = users[username]
+                before['role'] = self._normalize_role(user.get('role', 'operator'))
+                # Only a change of address is checked: a user re-saving the one it
+                # has, re-cased or not, keeps it even if another user shares it.
+                if (email is not None and not self._same_email(email, user.get('email'))
+                        and self._email_taken(users, email, username)):
+                    return EMAIL_TAKEN
 
-            # Never let the last *active* admin be disabled — that would lock
-            # everyone out of admin-gated endpoints. delete_user carries the
-            # parallel guard for removal.
-            if enabled is False and user.get('role') == 'admin':
-                if active_admin_count(users) <= 1:
-                    return False, "Cannot disable the last active admin user"
+                # SSO-managed accounts authenticate against the IdP and carry an
+                # empty password_hash on purpose. Refuse to set a local password so
+                # the row can never silently fall back to password login.
+                if password and user.get('oidc_subject'):
+                    return "Cannot set a password for an SSO-managed user"
 
-            # Demoting the last active admin out of the admin role is the same
-            # lockout in a different shape, so it carries the same guard as the
-            # disable/delete paths above.
-            if role is not None and user.get('role') == 'admin' and self._normalize_role(role) != 'admin':
-                if active_admin_count(users) <= 1:
-                    return False, "Cannot change the role of the last active admin user"
+                # Never let the last *active* admin be disabled — that would lock
+                # everyone out of admin-gated endpoints. delete_user carries the
+                # parallel guard for removal.
+                if enabled is False and user.get('role') == 'admin':
+                    if active_admin_count(users) <= 1:
+                        return "Cannot disable the last active admin user"
 
-            if password:
-                user['password_hash'] = self._hash_password(password)
-            if role is not None:
-                user['role'] = self._normalize_role(role)
-            if email is not None:
-                user['email'] = email
-            if enabled is not None:
-                user['enabled'] = enabled
-            
-            if self._save_users(users):
+                # Demoting the last active admin out of the admin role is the same
+                # lockout in a different shape, so it carries the same guard as the
+                # disable/delete paths above.
+                if role is not None and user.get('role') == 'admin' and self._normalize_role(role) != 'admin':
+                    if active_admin_count(users) <= 1:
+                        return "Cannot change the role of the last active admin user"
+
+                if password_hash:
+                    user['password_hash'] = password_hash
+                if role is not None:
+                    user['role'] = self._normalize_role(role)
+                if email is not None:
+                    user['email'] = email
+                if enabled is not None:
+                    user['enabled'] = enabled
+                return None
+
+            saved, refusal = self._change_users(change)
+            if refusal:
+                return False, refusal
+            if saved:
                 logger.info(f"User '{username}' updated successfully")
                 # A privilege change must not be outlived by a live session:
                 # disabling the account or changing its role revokes any
                 # in-memory sessions so the change takes effect immediately —
                 # the user re-authenticates under the new role, or is blocked.
-                role_changed = role is not None and self._normalize_role(role) != original_role
+                # A new password ends them too: it is what an admin sets when
+                # an account may be compromised, and a session opened with the
+                # old one would otherwise last its full lifetime. The session
+                # the change was made from, if it is the user's own, stays.
+                role_changed = role is not None and self._normalize_role(role) != before['role']
                 if enabled is False or role_changed:
                     self._invalidate_sessions_for_user(username)
+                elif password:
+                    self._invalidate_sessions_for_user(username, keep=keep_session)
                 return True, "User updated successfully"
             return False, "Failed to save user"
         except (OSError, ValueError, KeyError) as e:
@@ -1002,20 +1103,23 @@ class AuthManager:
     def delete_user(self, username):
         """Delete a user"""
         try:
-            users = self._get_users()
-            
-            if username not in users:
-                return False, "User not found"
-            
-            # Prevent deleting the last admin
-            # Count ALL admins (enabled or not) to prevent locking out by disabling the last one
-            admin_count = sum(1 for u in users.values() if u.get('role') == 'admin')
-            if users[username].get('role') == 'admin' and admin_count <= 1:
-                return False, "Cannot delete the last admin user"
-            
-            del users[username]
-            
-            if self._save_users(users):
+            def change(users):
+                if username not in users:
+                    return "User not found"
+
+                # Prevent deleting the last admin
+                # Count ALL admins (enabled or not) to prevent locking out by disabling the last one
+                admin_count = sum(1 for u in users.values() if u.get('role') == 'admin')
+                if users[username].get('role') == 'admin' and admin_count <= 1:
+                    return "Cannot delete the last admin user"
+
+                del users[username]
+                return None
+
+            saved, refusal = self._change_users(change)
+            if refusal:
+                return False, refusal
+            if saved:
                 logger.info(f"User '{username}' deleted successfully")
                 # Kill any live sessions so a deleted account can't keep acting.
                 self._invalidate_sessions_for_user(username)
@@ -1241,7 +1345,7 @@ class AuthManager:
         """
         return self._invalidate_sessions_for_user(username)
 
-    def _invalidate_sessions_for_user(self, username):
+    def _invalidate_sessions_for_user(self, username, keep=None):
         """Drop every in-memory session belonging to ``username``.
 
         Called when a user is disabled, demoted, or deleted so a live session
@@ -1253,7 +1357,7 @@ class AuthManager:
         """
         with self._session_lock:
             stale = [sid for sid, data in self._sessions.items()
-                     if data.get('user') == username]
+                     if data.get('user') == username and sid != keep]
             for sid in stale:
                 del self._sessions[sid]
         if stale:
@@ -1435,9 +1539,20 @@ class AuthManager:
             source = ('API_BEARER_TOKEN_FILE'
                       if os.getenv('API_BEARER_TOKEN_FILE')
                       else 'API_BEARER_TOKEN')
-            self.settings_manager.atomic_update({'api_bearer_token': cleaned})
+            saved = self.settings_manager.atomic_update({'api_bearer_token': cleaned})
+            if saved is False:
+                # save_settings refuses rather than raises (an invalid value
+                # elsewhere in settings.json, a write failure): the stored
+                # token is unchanged and still the one that authenticates.
+                logger.error(
+                    "Could not store the API Bearer Token supplied in %s, because "
+                    "the settings save was refused (the settings error above says "
+                    "why). The previously stored token still authenticates and "
+                    "the supplied one does not, until settings.json can be "
+                    "saved and CertMate is restarted.", source)
+                return False
             logger.warning(
-                "Reconciled the stored API bearer token from %s: the value "
+                "Reconciled the stored API Bearer Token from %s. The value "
                 "supplied there did not match what was stored, so enforcement "
                 "and authentication disagreed and every request with the "
                 "supplied token answered 401. The supplied token is now the "
@@ -1457,12 +1572,13 @@ class AuthManager:
         wrong token: an api_bearer_token_hash that no longer matches SECRET_KEY.
 
         The stored hash is HMAC-SHA256 keyed on SECRET_KEY. Restoring a backup
-        onto a host with a different SECRET_KEY leaves the hash unverifiable, so
-        the operator's own token — the right one — 401s on every request, and
-        nothing says why (the instance is not world-open thanks to the bearer
-        fail-closed, it just rejects). If the operator supplied a token via
-        API_BEARER_TOKEN(_FILE) and it does not verify against the stored HMAC
-        hash, log the likely cause and the fix. Best-effort and read-only: it
+        onto a host with a different SECRET_KEY leaves the hash unverifiable,
+        and so does a rotated token. Before #401 the operator's own token then
+        401'd on every request with nothing saying why; now
+        reconcile_bearer_token_from_env, which startup runs right after this,
+        stores the supplied token and logs whether it could. If the operator
+        supplied a token via API_BEARER_TOKEN(_FILE) and it does not verify
+        against the stored HMAC hash, log the likely cause. Best-effort and read-only: it
         never changes the stored hash (a wrong token must not overwrite it) and
         never raises into startup.
         """
@@ -1497,15 +1613,21 @@ class AuthManager:
             source = ('API_BEARER_TOKEN_FILE'
                       if os.getenv('API_BEARER_TOKEN_FILE')
                       else 'API_BEARER_TOKEN')
+            # Startup reconciles right after this (factory: reconcile_bearer_
+            # token_from_env), which stores the supplied token unless the save
+            # is refused, and says which. So this names the cause and points
+            # there: no "requests will 401", no API Keys page (this token
+            # cannot be changed there). No "name: value" in the text: the log
+            # redaction would hide the word after the colon.
             logger.warning(
                 "The %s supplied does not match the stored "
-                "api_bearer_token_hash. That hash is bound to SECRET_KEY "
-                "(HMAC-SHA256), so the usual cause is a SECRET_KEY different "
-                "from the one in effect when the token was hashed — typically "
-                "after restoring a backup onto a new host. API requests will "
-                "401 until this is resolved. Fix: provide the original "
-                "SECRET_KEY (SECRET_KEY or SECRET_KEY_FILE), or reset the "
-                "bearer token via the API Keys UI / a fresh settings save.",
+                "api_bearer_token_hash. Either the API Bearer Token was "
+                "rotated, or SECRET_KEY changed since it was hashed (for "
+                "example a backup restored onto a new host; the hash is "
+                "HMAC-SHA256 bound to SECRET_KEY). Startup now stores the "
+                "supplied token in its place; a later message says whether "
+                "it could. If SECRET_KEY changed, other values bound to it "
+                "may need attention too.",
                 source)
         except Exception as e:
             logger.debug(f"bearer-token staleness check skipped: {e}")
@@ -1641,13 +1763,27 @@ class AuthManager:
             # configured bearer token is always enforced here.
             if self.is_setup_mode():
                 if _refused_in_setup(request.method, request.path):
+                    # Audited: an attempt to change a fresh instance, or to
+                    # pull key material from it, before it has an owner is
+                    # worth a record. One entry per refusal, naming the route.
+                    if self._audit_logger:
+                        # Ungated like the sibling refusal in settings_routes
+                        # (_refuse_during_setup): the audit logger is built not
+                        # to raise, and keeping no broad handler here holds the
+                        # exception budget (#671).
+                        self._audit_logger.log_authz_denied(
+                            operation='setup_write_refused',
+                            resource_type='setup', resource_id=request.path[:128],
+                            reason='setup mode accepts only the first-admin bootstrap',
+                            user=SETUP_USERNAME, ip_address=request.remote_addr)
                     return None, ({
                         'error': ('Setup is not complete: every request is still '
                                   'served as admin to anyone who can reach this '
-                                  'instance, so deploy hooks, backups and '
-                                  'private-key downloads are refused until it is. '
-                                  'Create the first admin (or set '
-                                  'API_BEARER_TOKEN), sign in, then retry.'),
+                                  'instance, so until it is, the only change it '
+                                  'accepts is the first admin, and private keys '
+                                  'and backups are not served. Create the first '
+                                  'admin (or set API_BEARER_TOKEN), sign in, then '
+                                  'retry.'),
                         'code': 'SETUP_BOOTSTRAP_ONLY'}, 409)
                 return {'username': SETUP_USERNAME, 'role': 'admin'}, None
 

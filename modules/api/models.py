@@ -134,6 +134,90 @@ def create_api_models(api):
 
     # multi_provider_model removed as it is now flexible
 
+    acme_eab_key_model = api.model('AcmeEabKey', {
+        'kid': fields.String(description='The EAB key identifier a client sends'),
+        'allowed_identifiers': fields.List(fields.String, description='The names and addresses this key may order '
+                                           'certificates for: a DNS name, or *. and a DNS name for every name below it; '
+                                           'an IPv4 address, or an IPv4 network in CIDR form for every address in it '
+                                           '(API contract 2.58)'),
+        'note': fields.String(description='What the key is for'),
+        'created_at': fields.String(description='When it was created'),
+        'disabled': fields.Boolean(description='A disabled key enrols no one; the accounts it enrolled keep working'),
+        'accounts': fields.Integer(description='How many ACME accounts it enrolled'),
+    })
+    acme_eab_key_created_model = api.inherit('AcmeEabKeyCreated', acme_eab_key_model, {
+        'hmac_key': fields.String(description='The HMAC key, base64url. Shown in this answer only'),
+    })
+    acme_eab_keys_model = api.model('AcmeEabKeys', {
+        'eab_keys': fields.List(fields.Nested(acme_eab_key_model)),
+    })
+    acme_eab_key_create_model = api.model('AcmeEabKeyCreate', {
+        'kid': fields.String(description='The identifier; generated when left out'),
+        'allowed_identifiers': fields.List(fields.String, required=True,
+                                           description='The names and addresses this key may order certificates for'),
+        'note': fields.String(description='What the key is for'),
+    })
+    acme_server_model = api.model('AcmeServer', {
+        'enabled': fields.Boolean(description='Every /acme/ route answers 404 while false'),
+        'allow_http': fields.Boolean(description='Serve ACME over plain HTTP too; for labs and tests'),
+        'eab_required': fields.Boolean(description='An account needs an External Account Binding'),
+        'allowed_identifiers': fields.List(fields.String, description='The names and addresses an account enrolled '
+                                           'without an EAB key may order; empty, it orders nothing'),
+        'validity_days': fields.Integer(description='How many days a certificate from the ACME CA is valid'),
+        'directory_url': fields.String(description='The URL to give ACME clients, as this request reached the server'),
+        'eab_keys': fields.List(fields.Nested(acme_eab_key_model)),
+    })
+    acme_certificate_model = api.model('AcmeCertificate', {
+        'id': fields.String(description='The certificate id, as /acme/cert/<id> names it'),
+        'names': fields.List(fields.String, description='The DNS names it certifies'),
+        'serial': fields.String(description='The serial number, hexadecimal'),
+        'status': fields.String(description='valid, expired or revoked'),
+        'not_after': fields.String(description='When it expires'),
+        'created_at': fields.String(description='When it was issued'),
+        'revoked_at': fields.String(description='When it was revoked; null when it was not'),
+        'revocation_reason': fields.String(description='The RFC 5280 reason given; null when not revoked'),
+        'account_id': fields.String(description='The ACME account that ordered it'),
+        'eab_kid': fields.String(description='The EAB key that enrolled that account; null without one'),
+    })
+    acme_certificates_model = api.model('AcmeCertificates', {
+        'certificates': fields.List(fields.Nested(acme_certificate_model)),
+    })
+    acme_account_model = api.model('AcmeAccount', {
+        'id': fields.String(description='The account id, the last part of its ACME URL'),
+        'status': fields.String(description='valid or deactivated'),
+        'contact': fields.List(fields.String),
+        'eab_kid': fields.String(description='The EAB key that enrolled it; null without one'),
+        'created_at': fields.String(),
+        'orders': fields.Integer(),
+        'certificates': fields.Integer(),
+    })
+    acme_accounts_model = api.model('AcmeAccounts', {
+        'accounts': fields.List(fields.Nested(acme_account_model)),
+    })
+    acme_revoke_model = api.model('AcmeRevoke', {
+        'reason': fields.Integer(description='RFC 5280 reason: 0, 1, 3, 4 or 5; 0 when left out'),
+    })
+    acme_server_update_model = api.model('AcmeServerUpdate', {
+        'enabled': fields.Boolean(),
+        'allow_http': fields.Boolean(),
+        'eab_required': fields.Boolean(),
+        'allowed_identifiers': fields.List(fields.String),
+        'validity_days': fields.Integer(),
+    })
+
+    dns_provider_availability_item = api.model('DNSProviderAvailabilityItem', {
+        'provider': fields.String(description='Provider name, as dns_provider takes it'),
+        'plugin': fields.String(description='The certbot plugin it needs; null when it needs none '
+                                            '(the manual hook, acme-dns)'),
+        'available': fields.Boolean(description='Whether this instance can issue with it; null when '
+                                                'certbot could not be asked'),
+    })
+    dns_provider_availability_model = api.model('DNSProviderAvailability', {
+        'certbot_answered': fields.Boolean(description='False when `certbot plugins` could not be run'),
+        'checked_at': fields.String(description='When certbot was asked (cached for five minutes)'),
+        'providers': fields.List(fields.Nested(dns_provider_availability_item)),
+    })
+
     dns_providers_model = api.model('DNSProviders', {
         'cloudflare': fields.Nested(cloudflare_model),
         'route53': fields.Nested(route53_model),
@@ -194,6 +278,30 @@ def create_api_models(api):
             description="The CA's page explaining the window, when it gave one (https only)."),
     })
 
+    # The last renewal that failed, kept beside the certificate until a renewal
+    # replaces it (UX perception audit, 2026-11-18, P37).
+    last_renewal_attempt_model = api.model('LastRenewalAttempt', {
+        'attempted_at': fields.String(
+            description='When the renewal failed, RFC 3339 UTC with Z.'),
+        'outcome': fields.String(
+            enum=['failed'],
+            description="'failed': the only outcome kept; a renewal that happens removes the record."),
+        'error': fields.String(
+            description="What the renewal raised, certbot's own output included, up to 2000 characters."),
+        'hint': fields.String(
+            description=(
+                'What to check, the hint the renewal job gives for the same error, ending with '
+                '"The previous certificate is still in place."')),
+        'ca_failure': fields.String(
+            enum=['validation', 'rate_limit', 'account', 'order', 'other'],
+            description=(
+                "What the CA's answer, in the whole error, shows went wrong: validation (a challenge "
+                'failed), rate_limit, account (registration or account refused), order (new-order or '
+                'finalize refused: policy, CAA, identifier, CSR), other (the CA\'s own fault, such as '
+                'serverInternal, or any other ACME problem), or null '
+                'when the CA was not reached or it cannot be told. Since API contract 2.74.')),
+    })
+
     certificate_model = api.model('Certificate', {
         'domain': fields.String(required=True, description='Domain name'),
         'exists': fields.Boolean(description='Whether certificate exists'),
@@ -249,6 +357,20 @@ def create_api_models(api):
                 'and the CA issued its default profile instead, UTC; null '
                 'otherwise. Added in API contract 2.41.'
             )),
+        'ip_address': fields.String(
+            description=(
+                'The IPv4 address an IP-address certificate is for (#1130), '
+                'whose domain is then the derived name ip-<address with '
+                'dashes>; null for a domain certificate. Added in API '
+                'contract 2.57.'
+            )),
+        'host': fields.String(
+            description=(
+                'Where the certificate is served: the address of an IP '
+                'certificate, the host its metadata names for a certificate '
+                'named apart from its domain (#854), and its domain otherwise. '
+                'Always present. Added in API contract 2.59.'
+            )),
         'renews_at': fields.String(
             description=(
                 'The instant the renewal sweep renews this certificate at, UTC '
@@ -258,6 +380,64 @@ def create_api_models(api):
                 'lifetime left. Null when the certificate could not be parsed, '
                 'and for an external certificate, which CertMate never renews '
                 '(2.47). Added in API contract 2.40.'
+            )),
+        'expiry_status': fields.String(
+            enum=['ok', 'warning', 'critical', 'expired'],
+            description=(
+                "How urgent the certificate is, by the renewal rule rather than "
+                "fixed day counts: 'warning' once renewal is due (renews_at, or "
+                "for an external certificate the margin the rule would give it), "
+                "'critical' once it is overdue (a sixth of the lifetime left, and "
+                "never earlier than 7 days before expiry), 'expired' after "
+                "not_after. 30 and 7 days for a 90-day certificate, 80 and 26 "
+                "hours for a 160-hour one. Expiry only: a missing key shows in "
+                "needs_renewal and private_key_state. Added in API contract 2.62."
+            )),
+        'not_before': fields.String(
+            description=(
+                'The start of the validity period, UTC with a Z. With expires_at '
+                'it gives the lifetime the renewal rule works from. Added in API '
+                'contract 2.62.'
+            )),
+        # The leaf's public key, read and classified as the crypto report reads it
+        # (#1578). All five are null when there is no certificate to read.
+        'key_algorithm': fields.String(
+            description=(
+                "The certificate's public key algorithm, as the inventory and the "
+                "crypto report name it: RSA, ECDSA, Ed25519, Ed448, DSA, ML-DSA-44, "
+                "ML-DSA-65, ML-DSA-87, or Unknown for a key that cannot be read or "
+                "named. Null when there is no certificate or it could not be "
+                "parsed. Since API contract 2.85."
+            )),
+        'key_size': fields.Integer(
+            description=(
+                'The key size in bits: the modulus for RSA and DSA, the curve '
+                'size for ECDSA, 256 for Ed25519 and 448 for Ed448. Null for '
+                'ML-DSA, whose parameter set is its name, and for Unknown. '
+                'Since API contract 2.85.'
+            )),
+        'key_curve': fields.String(
+            description=(
+                "The elliptic curve of an ECDSA key as cryptography names it "
+                "(secp256r1, secp384r1, secp521r1, ...); null for any other "
+                "key. Since API contract 2.85."
+            )),
+        'key_classification': fields.String(
+            enum=['weak', 'acceptable', 'modern', 'pqc', 'unknown'],
+            description=(
+                "The key's class, by the rule GET /api/inventory/crypto-report "
+                "applies, and equal to that report's key_classification for the "
+                "same certificate: 'weak' (RSA under 2048 bits, an elliptic curve "
+                "other than P-256, P-384 and P-521, DSA), 'acceptable' (RSA from "
+                "2048 bits, ECDSA on those three curves), 'modern' (Ed25519, "
+                "Ed448), 'pqc' (ML-DSA), 'unknown' (key_algorithm Unknown). "
+                "The key alone: the report's classification also weighs the "
+                "signature. Since API contract 2.85."
+            )),
+        'key_detail': fields.String(
+            description=(
+                "Why the key has its class, in the crypto report's words, such "
+                "as 'RSA 1024-bit is below 2048-bit'. Since API contract 2.85."
             )),
         'usable': fields.Boolean(
             description=(
@@ -304,6 +484,11 @@ def create_api_models(api):
         'alias_dns_provider': fields.String(description='DNS provider used to manage the alias target'),
         'san_domains': fields.List(fields.String, description='Subject Alternative Names included in the certificate'),
         'ca_provider': fields.String(description='CA used at issuance, or selected for the next renewal of an imported certificate (from metadata)'),
+        'staging': fields.Boolean(description=(
+            'True when the CA CertMate records for the certificate is a staging one, whose certificates '
+            'browsers do not trust: ca_provider letsencrypt_staging, or a certificate recorded with the '
+            'staging flag (before 2.12.0, Let\'s Encrypt staging was ca_provider letsencrypt with it). For an '
+            'imported certificate it is about the CA it renews from. Since API contract 2.74.')),
         'ca_account_id': fields.String(description=(
             'CA account used at issuance, or selected for renewal of an imported certificate')),
         'imported_at': fields.String(description=(
@@ -334,6 +519,13 @@ def create_api_models(api):
                 "What the CA's ARI endpoint said at the last renewal sweep. "
                 'Null when no sweep has asked about this certificate yet, '
                 'including right after a renewal. Since API contract 2.23.')),
+        'last_renewal_attempt': fields.Nested(
+            last_renewal_attempt_model, allow_null=True,
+            description=(
+                'The last renewal of this certificate that failed: a request, a job or the '
+                'renewal sweep. Null when none has failed, after a renewal that happened, and '
+                'once a reissue or an upload has replaced the certificate it was about. The '
+                'certificate being served is unchanged by a failed renewal. Since API contract 2.70.')),
         # The six fields below have been null in every answer since they were added (v2.2.0):
         # nothing computes them. Deprecated, and removed by the next MAJOR of the API contract
         # (#1114); they are sent, as null, until then. `latest_issuance` is `created_at` or
@@ -400,6 +592,19 @@ def create_api_models(api):
             description="Global default ECDSA curve — applied when default_key_type='ecdsa'.",
             enum=['secp256r1', 'secp384r1']
         ),
+        'client_cert_key_type': fields.String(
+            description=("Key type CertMate generates for a client certificate that names none "
+                         "(#1421). Added in API contract 2.64."),
+            enum=['rsa', 'ecdsa']
+        ),
+        'client_cert_key_size': fields.Integer(
+            description="RSA key size for client certificates, when client_cert_key_type='rsa'.",
+            enum=[2048, 3072, 4096]
+        ),
+        'client_cert_elliptic_curve': fields.String(
+            description="ECDSA curve for client certificates, when client_cert_key_type='ecdsa'.",
+            enum=['secp256r1', 'secp384r1']
+        ),
         'dns_propagation_seconds': fields.Raw(
             description=('Seconds certbot waits after publishing the DNS-01 TXT record '
                          'before the CA checks it, per DNS provider, e.g. '
@@ -418,7 +623,10 @@ def create_api_models(api):
         'auto_renew': fields.Boolean(default=True, description=(
             'Enable automatic renewal; false keeps the imported certificate until manual action. '
             'Defaults to false, and must stay false, for an external certificate')),
-        'domain': fields.String(description='Optional primary identity; defaults to the first DNS name in the certificate'),
+        'domain': fields.String(description=(
+            'Optional primary identity; defaults to the first DNS name in the certificate. For an external '
+            'certificate, its first DNS name with a domain, or, when it has none, its first IPv4 address, '
+            'filed as ip-a-b-c-d. Its single-label names and IPv6 addresses are additional names only')),
         'certificate': fields.String(required=True, description='One leaf certificate in PEM format (max 64 KiB)'),
         'chain': fields.String(required=True, description=(
             'PEM issuers in order, intermediate first (max 64 KiB; root optional)')),
@@ -445,7 +653,19 @@ def create_api_models(api):
     })
 
     create_cert_model = api.model('CreateCertificate', {
-        'domain': fields.String(required=True, description='Primary domain name to create certificate for'),
+        'domain': fields.String(required=True, description=(
+            'Primary domain name to create certificate for, or a globally routable '
+            "IPv4 address: Let's Encrypt issues for it over HTTP-01 in the 'shortlived' "
+            'profile, and the certificate is named ip-<address with dashes> (#1130). '
+            'An address added in API contract 2.57.')),
+        'name': fields.String(description=(
+            'Optional. A name for the certificate apart from its domain, for a '
+            'second certificate for the same domain (#854): it has the shape of '
+            'a DNS name, is never a wildcard, and is not taken by an IP-address '
+            'certificate. Every later request takes the name; `domain` is '
+            'answered as `host`. Leave it out, or equal to `domain`, for a '
+            'certificate named by its domain. Added in API contract 2.61.'
+        )),
         'san_domains': fields.List(fields.String,
                                    description='Additional SANs (e.g., ["*.example.com"])'),
         'dns_provider': fields.String(
@@ -520,6 +740,12 @@ def create_api_models(api):
         'dns_provider': fields.String(description='Omit to keep the value the certificate was issued with'),
         'account_id': fields.String(description='Omit to keep the value the certificate was issued with'),
         'ca_provider': fields.String(description='Omit to keep the value the certificate was issued with'),
+        'ca_account_id': fields.String(
+            description=("CA account to reissue under (#1465). Omit to keep the "
+                         "certificate's account while the CA stays the same (another "
+                         "CA starts from its default account); pass '' for the CA's "
+                         "default account. An account the CA does not have is refused "
+                         "with 400. Since API contract 2.76.")),
         'challenge_type': fields.String(
             description='Omit to keep the issued challenge (prevalidated is Sectigo-only)',
             enum=['dns-01', 'http-01', 'prevalidated']),
@@ -779,6 +1005,16 @@ def create_api_models(api):
     return {
         'settings_model': settings_model,
         'dns_providers_model': dns_providers_model,
+        'dns_provider_availability_model': dns_provider_availability_model,
+        'acme_server_model': acme_server_model,
+        'acme_server_update_model': acme_server_update_model,
+        'acme_eab_key_model': acme_eab_key_model,
+        'acme_eab_key_created_model': acme_eab_key_created_model,
+        'acme_eab_keys_model': acme_eab_keys_model,
+        'acme_eab_key_create_model': acme_eab_key_create_model,
+        'acme_certificates_model': acme_certificates_model,
+        'acme_accounts_model': acme_accounts_model,
+        'acme_revoke_model': acme_revoke_model,
         'cache_stats_model': cache_stats_model,
         'cache_clear_response_model': cache_clear_response_model,
         'browser_deployment_model': browser_deployment_model,

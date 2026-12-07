@@ -33,13 +33,12 @@
     // Pure helpers (no side effects — testable as a unit)
     // ──────────────────────────────────────────────────────────────────
 
+    // Sizes read the same here as on the rest of the UI: CertMate.formatBytes
+    // (certmate.js, loaded before this file by base.html) picks the unit. A
+    // size the snapshot does not have is said to be unknown, not "0 B".
     function _humanBytes(n) {
         if (n === null || n === undefined) return 'unknown';
-        if (n < 1024) return n + ' B';
-        var units = ['KB', 'MB', 'GB', 'TB'];
-        var v = n / 1024, i = 0;
-        while (v >= 1024 && i < units.length - 1) { v /= 1024; i++; }
-        return v.toFixed(1) + ' ' + units[i];
+        return CM.formatBytes(n);
     }
 
     function _browserLabel(ua) {
@@ -166,7 +165,7 @@
         var title = 'Report this issue — manual paste';
         box.innerHTML =
             '<div class="px-6 py-4 border-b border-border">' +
-                '<h3 class="text-lg font-semibold text-foreground">' + CM.escapeHtml(title) + '</h3>' +
+                '<h2 class="text-lg font-semibold text-foreground">' + CM.escapeHtml(title) + '</h2>' +
                 '<p class="text-sm text-muted mt-1">Your browser blocked the clipboard or new-tab automation. Copy the markdown below and open the issue manually.</p>' +
             '</div>' +
             '<div class="px-6 py-4">' +
@@ -174,8 +173,8 @@
                 '<div class="flex justify-between items-center mt-4">' +
                     '<a target="_blank" rel="noopener" href="' + CM.escapeHtml(issueUrl) + '" class="text-info-fg hover:underline text-sm">Open GitHub issue form &nearr;</a>' +
                     '<div class="flex gap-2">' +
-                        '<button data-action="copy" class="px-4 py-2 rounded-lg text-sm font-medium bg-blue-600 text-white hover:bg-blue-700">Copy markdown</button>' +
-                        '<button data-action="close" class="px-4 py-2 rounded-lg text-sm font-medium bg-surface-2 text-label hover:bg-gray-200 dark:hover:bg-gray-600">Close</button>' +
+                        '<button data-action="copy" class="btn btn-primary">Copy markdown</button>' +
+                        '<button data-action="close" class="btn btn-secondary">Close</button>' +
                     '</div>' +
                 '</div>' +
             '</div>';

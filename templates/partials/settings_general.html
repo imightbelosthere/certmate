@@ -1,15 +1,26 @@
 <!-- TAB: General Settings -->
-                    <div x-show="tab === 'general'" x-cloak id="settings-panel-general" role="tabpanel" aria-labelledby="settings-tab-general" tabindex="0">
+                    <!-- The shell of every settings tab (#1511, P66): a bordered card,
+                         an 18px/600 title with an icon, one description line, and
+                         the sections as 14px/600 subsections. Below sm the card
+                         draws no border, shadow or padding, so on a phone the
+                         fields are as wide as they were without it. -->
+                    <div x-show="tab === 'general'" x-cloak id="settings-panel-general" role="tabpanel" aria-labelledby="settings-tab-general" tabindex="0"
+                         class="bg-surface border-border rounded-lg sm:border sm:shadow-sm sm:p-6">
+                    <h2 class="text-lg font-semibold text-foreground flex items-center mb-4">
+                        <i class="fas fa-cogs mr-2 text-primary" aria-hidden="true"></i>
+                        General Settings
+                    </h2>
+                    <p class="text-sm text-muted mb-6">The theme, the defaults for renewing and creating certificates, and the API Bearer Token.</p>
                     <!-- Appearance Section — client-side display preference (stored in
                          localStorage, not the server settings form). Auto follows the OS
                          colour scheme; Light / Dark force an override. Buttons call the
                          global setTheme() defined in base.html; aria-pressed drives both
                          the active styling and the screen-reader announcement. -->
-                    <div class="pb-2">
-                        <h4 class="text-base font-semibold text-foreground mb-3">
-                            <i class="fas fa-palette mr-1 text-primary"></i>
+                    <div>
+                        <h3 class="text-sm font-semibold text-foreground mb-3">
+                            <i aria-hidden="true" class="fas fa-palette mr-1 text-primary"></i>
                             Appearance
-                        </h4>
+                        </h3>
                         <label class="block text-xs font-medium text-muted mb-2">Theme</label>
                         <div class="inline-flex rounded-lg border border-border bg-surface-2 p-0.5" role="group" aria-label="Theme preference">
                             <button type="button" data-theme-option="auto" data-click="setTheme" data-args='["auto"]' aria-pressed="false"
@@ -29,10 +40,10 @@
                     </div>
                     <!-- General Certificate Settings Section -->
                     <div class="border-t border-border pt-6 mt-6">
-                        <h4 class="text-base font-semibold text-foreground mb-3">
-                            <i class="fas fa-cogs mr-1 text-primary"></i>
+                        <h3 class="text-sm font-semibold text-foreground mb-3">
+                            <i aria-hidden="true" class="fas fa-cogs mr-1 text-primary"></i>
                             Certificate Management Settings
-                        </h4>
+                        </h3>
                         
                         <div class="space-y-4">
                             <!-- Auto Renewal Setting -->
@@ -55,7 +66,7 @@
                                  deployments. This control shipped missing, so
                                  the only way to turn it on was to edit
                                  settings.json by hand. -->
-                            <div>
+                            <div data-applies-now>
                                 <label class="flex items-center">
                                     <input type="checkbox" id="update_check_enabled"
                                            name="update_check_enabled"
@@ -63,6 +74,7 @@
                                     <span class="ml-2 text-sm text-label">Check GitHub for new CertMate releases</span>
                                 </label>
                                 <p class="mt-1 text-xs text-muted">
+                                    <span class="font-medium text-label">Applies immediately</span>, not with the Save button below.
                                     Off by default. When on, this instance contacts
                                     api.github.com once a day and the footer says when a
                                     newer release exists. A check that cannot reach GitHub
@@ -72,7 +84,7 @@
 
                             <!-- Renewal Threshold Setting -->
                             <div>
-                                <label class="block text-xs font-medium text-muted mb-2">
+                                <label for="renewal_threshold_days" class="block text-xs font-medium text-muted mb-2">
                                     Certificate Renewal Threshold (days)
                                 </label>
                                 <input type="number" id="renewal_threshold_days" name="renewal_threshold_days" 
@@ -87,14 +99,14 @@
 
                             <!-- Cache TTL Setting -->
                             <div>
-                                <label class="block text-xs font-medium text-muted mb-2">
+                                <label for="cache_ttl" class="block text-xs font-medium text-muted mb-2">
                                     Cache TTL (seconds)
                                 </label>
                                 <input type="number" id="cache_ttl" name="cache_ttl"
                                        min="0" max="86400" value="300"
                                        class="w-32 px-3 py-2 border border-border rounded-md shadow-sm focus:outline-none focus:ring-primary focus:border-primary bg-input text-foreground text-sm">
                                 <p class="mt-1 text-xs text-muted">
-                                    How long to cache DNS responses (default: 300 seconds)
+                                    How long the dashboard's deployment status of a certificate is kept before it is checked again (default: 300 seconds)
                                 </p>
                             </div>
 
@@ -105,17 +117,25 @@
                                 </label>
                                 <input type="password" id="pfx_password" name="pfx_password"
                                        autocomplete="new-password"
-                                       placeholder="Leave blank to disable / keep current"
-                                       class="w-72 px-3 py-2 border border-border rounded-md shadow-sm focus:outline-none focus:ring-primary focus:border-primary bg-input text-foreground text-sm">
-                                <p class="mt-1 text-xs text-muted">
-                                    When set, each certificate is also written as an encrypted <code class="text-xs">cert.pfx</code> (PKCS#12) using this password, downloadable for Windows hosts. Leave blank to disable. Stored like other secrets and never shown again after saving.
+                                       placeholder="New password"
+                                       aria-describedby="pfx_password_help pfx_password_state"
+                                       class="w-full max-w-72 px-3 py-2 border border-border rounded-md shadow-sm focus:outline-none focus:ring-primary focus:border-primary bg-input text-foreground text-sm">
+                                <!-- A line's height from the first paint: filled once the settings load,
+                                     and an empty one would push the rest down then. -->
+                                <p id="pfx_password_state" class="mt-1 text-xs text-label">&nbsp;</p>
+                                <label class="mt-1 flex items-center gap-2 text-xs text-label">
+                                    <input type="checkbox" id="pfx_password_clear" class="rounded border-border">
+                                    Remove the saved password and stop writing <code class="text-xs">cert.pfx</code>
+                                </label>
+                                <p id="pfx_password_help" class="mt-1 text-xs text-muted">
+                                    When set, each certificate is also written as an encrypted <code class="text-xs">cert.pfx</code> (PKCS#12) using this password, downloadable for Windows hosts. Left blank, the field changes nothing; to turn the export off, tick the box above and save. Stored like other secrets and never shown again after saving.
                                 </p>
                             </div>
 
                             <!-- Default Certificate Key Shape -->
                             <div class="border-t border-border pt-4">
                                 <label class="block text-sm font-medium text-label mb-2">
-                                    <i class="fas fa-key mr-1 text-purple-500"></i>
+                                    <i aria-hidden="true" class="fas fa-key mr-1 text-purple-500"></i>
                                     Default Certificate Key
                                 </label>
                                 <p class="mb-3 text-xs text-muted">
@@ -149,38 +169,55 @@
                                         </select>
                                     </div>
                                 </div>
+                                <!-- Client certificates (#1421): one list, since it is one choice. -->
+                                <div class="mt-4">
+                                    <label for="client_cert_key_shape" class="block text-xs font-medium text-muted mb-1">Client Certificate Key</label>
+                                    <select id="client_cert_key_shape" name="client_cert_key_shape"
+                                            class="w-full md:w-1/2 px-3 py-2 border border-border rounded-md shadow-sm focus:outline-none focus:ring-primary focus:border-primary bg-input text-foreground text-sm">
+                                        <option value="rsa:2048">RSA 2048 (default)</option>
+                                        <option value="rsa:3072">RSA 3072</option>
+                                        <option value="rsa:4096">RSA 4096</option>
+                                        <option value="ecdsa:secp256r1">ECDSA P-256</option>
+                                        <option value="ecdsa:secp384r1">ECDSA P-384</option>
+                                    </select>
+                                    <p class="mt-1 text-xs text-muted">The key CertMate generates for a new client certificate that does not pick one. A renewal keeps the kind of key of the certificate it replaces.</p>
+                                </div>
                             </div>
                         </div>
                     </div>
 
                     <!-- API Security Settings Section -->
                     <div class="border-t border-border pt-6 mt-6">
-                        <h4 class="text-base font-semibold text-foreground mb-3">
-                            <i class="fas fa-key mr-1 text-primary"></i>
+                        <h3 class="text-sm font-semibold text-foreground mb-3">
+                            <i aria-hidden="true" class="fas fa-key mr-1 text-primary"></i>
                             API Security Settings
-                        </h4>
+                        </h3>
                         
                         <div class="space-y-4">
                             <!-- API Bearer Token Setting -->
                             <div>
-                                <label class="block text-xs font-medium text-muted mb-2">
+                                <label for="api_bearer_token" class="block text-xs font-medium text-muted mb-2">
                                     API Bearer Token
                                 </label>
                                 <div class="flex items-center space-x-2">
-                                    <input type="password" id="api_bearer_token" name="api_bearer_token" 
-                                           placeholder="Enter a secure token for API authentication"
-                                           class="flex-1 px-3 py-2 border border-border rounded-md shadow-sm focus:outline-none focus:ring-primary focus:border-primary bg-input text-foreground text-sm">
-                                    <button type="button" data-click="toggleTokenVisibility" 
+                                    <!-- Read-only and without a name: the bulk save refuses it (UX audit P04). -->
+                                    <input type="password" id="api_bearer_token" readonly
+                                           aria-describedby="api_bearer_token_help"
+                                           placeholder="Not set"
+                                           class="flex-1 min-w-0 px-3 py-2 border border-border rounded-md shadow-sm focus:outline-none focus:ring-primary focus:border-primary bg-input text-foreground text-sm">
+                                    <button type="button" data-click="toggleTokenVisibility" id="tokenToggleBtn"
+                                            aria-label="Show token" aria-pressed="false" aria-controls="api_bearer_token"
                                             class="px-3 py-2 text-muted hover:text-gray-700 dark:hover:text-gray-200">
-                                        <i class="fas fa-eye" id="tokenToggleIcon"></i>
-                                    </button>
-                                    <button type="button" data-click="generateToken"
-                                            class="px-3 py-2 border border-primary text-primary rounded-md hover:bg-primary hover:text-white text-sm transition-colors">
-                                        <i class="fas fa-random mr-1"></i> Generate
+                                        <i class="fas fa-eye" id="tokenToggleIcon" aria-hidden="true"></i>
                                     </button>
                                 </div>
-                                <p class="mt-1 text-xs text-muted">
-                                    Token used for API authentication. Required for API access after initial setup.
+                                <p id="api_bearer_token_help" class="mt-1 text-xs text-muted">
+                                    This token has full admin access. It cannot be changed here.
+                                    To rotate it, set <code class="text-xs">API_BEARER_TOKEN</code>
+                                    (or <code class="text-xs">API_BEARER_TOKEN_FILE</code>, the path of a file that holds it, which wins when both are set)
+                                    to a new random token of at least 32 characters, for example from <code class="text-xs">openssl rand -hex 32</code>,
+                                    and restart CertMate: the old token then stops working.
+                                    For scripts and agents, create a scoped key in <a href="#apikeys" class="text-primary hover:underline">Settings → API Keys</a> instead.
                                 </p>
                             </div>
                         </div>

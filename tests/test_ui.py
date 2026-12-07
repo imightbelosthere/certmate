@@ -61,7 +61,7 @@ class TestNavigation:
         # replaced with "Quick Start" as the first section. Match the current
         # nav strip + section heading so the test reflects the shipping UI.
         expect(browser_page.locator("nav[aria-label='Help sections']")).to_be_visible()
-        expect(browser_page.locator("h3:has-text('Quick Start')")).to_be_visible()
+        expect(browser_page.locator("h2:has-text('Quick Start')")).to_be_visible()
 
     @pytest.mark.xfail(reason="Alpine.js defer timing in headless Chromium", strict=False)
     def test_client_certs_navigation(self, browser_page):
@@ -213,10 +213,12 @@ class TestCAAndChallengeToggles:
         # The DNS-tab Google panel is a distinct element and stays hidden.
         expect(browser_page.locator('#google-config')).to_be_hidden()
 
-    def test_http01_hides_dns_config_panels(self, browser_page):
-        """Choosing HTTP-01 hides both the provider picker and the per-provider
-        config panels. Regression: the panels are siblings of the picker, so a
-        previously selected DNS config lingered under HTTP-01 (#226)."""
+    def test_http01_keeps_the_dns_providers_in_reach(self, browser_page):
+        """Choosing HTTP-01 leaves the provider picker and the per-provider
+        config panels where they are (audit P21). They used to be hidden
+        (#226), and a user told by the setup wizard to add a DNS provider
+        later in Settings found no provider and no Add Account there. A
+        certificate can choose DNS-01 whatever the default."""
         browser_page.goto(f"{BASE_URL}/settings")
         browser_page.wait_for_load_state("networkidle")
 
@@ -230,18 +232,18 @@ class TestCAAndChallengeToggles:
         browser_page.wait_for_timeout(300)
         expect(browser_page.locator('#cloudflare-config')).to_be_visible(timeout=5000)
 
-        # Switch to HTTP-01 — picker and config panels must both disappear.
+        # Switch to HTTP-01: picker, panel and Add Account stay.
         browser_page.click('label:has(input[name="challenge_type"][value="http-01"])')
-        browser_page.wait_for_timeout(300)
-        expect(browser_page.locator('#dns-provider-section')).to_be_hidden()
-        expect(browser_page.locator('#dns-config-section')).to_be_hidden()
-        expect(browser_page.locator('#cloudflare-config')).to_be_hidden()
-
-        # Switching back to DNS-01 restores them.
-        browser_page.click('label:has(input[name="challenge_type"][value="dns-01"])')
         browser_page.wait_for_timeout(300)
         expect(browser_page.locator('#dns-provider-section')).to_be_visible()
         expect(browser_page.locator('#dns-config-section')).to_be_visible()
+        expect(browser_page.locator('#cloudflare-config')).to_be_visible()
+        expect(browser_page.locator('#cloudflare-add-account')).to_be_visible()
+
+        # Back to DNS-01 for the tests after this one.
+        browser_page.click('label:has(input[name="challenge_type"][value="dns-01"])')
+        browser_page.wait_for_timeout(300)
+        expect(browser_page.locator('#dns-provider-section')).to_be_visible()
 
 
 class TestSettingsCloudflareFlow:
@@ -344,7 +346,7 @@ class TestHelpPageUI:
         browser_page.goto(f"{BASE_URL}/help")
         browser_page.wait_for_load_state("networkidle")
         expect(browser_page.locator("section#quick-start")).to_be_visible()
-        expect(browser_page.locator("section#quick-start h3")).to_contain_text("Quick Start")
+        expect(browser_page.locator("section#quick-start h2")).to_contain_text("Quick Start")
 
     def test_troubleshooting_section_visible(self, browser_page):
         """The Troubleshooting section is the diagnostic anchor users hit when
@@ -477,9 +479,13 @@ class TestClientCertListKeepsItsFilter:
         expect(row(ids[0])).to_be_visible(timeout=10000)
         expect(row(ids[1])).to_have_count(0)
 
-        # The details panel has the PKCS#12 button next to crt/key/csr.
+        # The details panel has the PKCS#12 button next to crt/key/csr. Since
+        # P49 it is a download only with a PFX password set, and otherwise
+        # drawn unavailable with the reason (both states are tested in
+        # test_ui_client_certificates_trust_material.py); this instance may
+        # have either, so the button is looked for by its label.
         row(ids[0]).click()
-        pfx = browser_page.locator('button[data-click="downloadCertFile"][data-args*="pfx"]')
+        pfx = browser_page.locator('#certModal button:has-text(".pfx")')
         expect(pfx).to_be_visible(timeout=5000)
 
 

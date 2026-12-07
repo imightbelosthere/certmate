@@ -8,13 +8,13 @@ The CertMate MCP server exposes the following tools to AI assistants:
 
 **Inventory & status**
 1. **`certmate_list_certificates`** — Lists all certificates managed by the active CertMate instance (with expiry, status, domains).
-2. **`certmate_get_certificate`** — Full detail for one domain: status, days until expiry, SANs, DNS/CA provider, auto-renew flag. Use it to decide whether a cert needs renewing.
+2. **`certmate_get_certificate`** — Full detail for one domain: status, days until expiry, SANs, DNS/CA provider, auto-renew flag, and `host`, where the certificate is served (its address for an IP certificate). Use it to decide whether a cert needs renewing.
 3. **`certmate_get_activity`** — Recent activity/audit log, to diagnose what changed or failed.
 4. **`certmate_diagnostics`** — Comprehensive, sanitized diagnostic snapshot.
 5. **`certmate_get_settings`** — Global settings and configuration, with secret values masked.
 
 **Lifecycle operations**
-6. **`certmate_create_certificate`** — Requests a new TLS certificate for a domain (optional DNS provider, account, CA). The server always asks for async issuance, so this returns a `job_id` (HTTP 202) to poll.
+6. **`certmate_create_certificate`** — Requests a new TLS certificate for a domain (optional name, DNS provider, account, CA). A `name` names a second certificate for a domain apart from it; it needs API contract 2.61, which the tool asks the server for first. The server always asks for async issuance, so this returns a `job_id` (HTTP 202) to poll.
 7. **`certmate_renew_certificate`** — Renews an existing certificate if CertMate considers it due under its renewal policy; one that is not yet due is left as it is, and the job reports `renewed: false`. Also async: returns a `job_id`.
 8. **`certmate_get_job`** — Polls an async create/renew/update job by `job_id` until its status is `succeeded` or `failed` (`queued` and `running` are not final).
 9. **`certmate_set_auto_renew`** — Enables or disables automatic renewal for a single domain.
@@ -26,7 +26,7 @@ The CertMate MCP server exposes the following tools to AI assistants:
 13. **`certmate_list_dns_accounts`** — Configured DNS provider accounts (credentials masked); use a returned account id as `account_id` when creating a certificate. **Requires `admin`.**
 
 **Editing and removing**
-14. **`certmate_update_certificate`** — Changes an existing certificate's coverage in place by reissuing it: replace the SAN set and/or the DNS-01 alias. The primary domain is the certificate's identity and cannot be changed here. Returns a `job_id`.
+14. **`certmate_update_certificate`** — Changes an existing certificate's coverage in place by reissuing it: replace the SAN set and/or the DNS-01 alias, or reissue it under another CA account with `ca_account_id`: an account id is that account, `""` is the CA's default account, and leaving it out keeps the account it was issued under. An account needs API contract 2.76, which the tool asks the server for first. The primary domain is the certificate's identity and cannot be changed here. Returns a `job_id`.
 15. **`certmate_delete_certificate`** — **Destructive and not reversible.** Removes the certificate files from disk and the domain from settings. **Requires `admin`.**
 16. **`certmate_get_certificate_file`** — Returns one certificate file as raw, pasteable PEM rather than JSON-wrapped. `cert.pem`, `chain.pem` and `fullchain.pem` are readable by a `viewer`; `privkey.pem`, `combined.pem` and `cert.pfx` carry key material and need `operator`.
 
@@ -53,11 +53,12 @@ the `account_id` in the prompt instead, or give it an admin token deliberately.
 ## Setup & Configuration
 
 ### Prerequisites
-- Node.js (>= 20 — `mcp/package.json` declares `engines.node: ">=20.0.0"`)
-- npm
+- Node.js 20 or later (`mcp/package.json` declares `engines.node: ">=20.0.0"`)
 
 ### Installation
-Navigate to the `mcp/` directory in the CertMate repository and install the dependencies:
+The server is published on npm as [`certmate-mcp-server`](https://www.npmjs.com/package/certmate-mcp-server). An MCP client runs it with `npx`, so there is nothing to install beforehand: the configuration examples below start it with `npx -y certmate-mcp-server`.
+
+To run it from a checkout instead (for development), install its dependencies and point the client at `node /absolute/path/to/certmate/mcp/index.js`:
 ```bash
 cd mcp
 npm install
@@ -66,21 +67,21 @@ npm install
 ### Environment Variables
 The MCP server communicates with the CertMate REST API and requires two environment variables:
 - `CERTMATE_URL` — The URL of your CertMate instance (default: `http://localhost:8000`).
-- `CERTMATE_TOKEN` — A valid API Bearer token with appropriate role permissions (typically `operator` or `admin`). For an auditable agent, use a key flagged as an agent key (see [Audit attribution](#audit-attribution)).
+- `CERTMATE_TOKEN` — An API key with the role permissions it needs (typically `operator` or `admin`), or the API Bearer Token, which has full admin access. For an auditable agent, use a key flagged as an agent key (see [Audit attribution](#audit-attribution)).
 
 Optional:
 - `CERTMATE_AGENT_SESSION` — Overrides the per-process session id the server sends on every call (`X-CertMate-Agent-Session`), so a run can be correlated with an external orchestrator's id. A fresh UUID is generated per process if unset.
 - `CERTMATE_AGENT_ID` — A label for this agent deployment (`X-CertMate-Agent-Id`, default `certmate-mcp-server`).
 
 ### Integration Example (Claude Desktop Config)
-To add the CertMate MCP server to Claude Desktop, add the following to your configuration file (usually located at `~/Library/Application Support/Claude/claude_desktop_config.json` on macOS or `%APPDATA%\Claude\claude_desktop_config.json` on Windows):
+To add the CertMate MCP server to Claude Desktop, add the following to your configuration file (usually located at `~/Library/Application Support/Claude/claude_desktop_config.json` on macOS or `%APPDATA%\Claude\claude_desktop_config.json` on Windows). Cursor reads the same block from `~/.cursor/mcp.json`.
 
 ```json
 {
   "mcpServers": {
     "certmate": {
-      "command": "node",
-      "args": ["/absolute/path/to/certmate/mcp/index.js"],
+      "command": "npx",
+      "args": ["-y", "certmate-mcp-server"],
       "env": {
         "CERTMATE_URL": "http://localhost:8000",
         "CERTMATE_TOKEN": "your_secure_bearer_token"
@@ -90,11 +91,20 @@ To add the CertMate MCP server to Claude Desktop, add the following to your conf
 }
 ```
 
+### Claude Code
+
+```bash
+claude mcp add certmate --scope user \
+  -e CERTMATE_URL=http://localhost:8000 \
+  -e CERTMATE_TOKEN=your_secure_bearer_token \
+  -- npx -y certmate-mcp-server
+```
+
 ### Other MCP clients (Gemini, etc.)
 
 The server speaks plain MCP over stdio, so any client that supports MCP works the
-same way: point it at `node /absolute/path/to/certmate/mcp/index.js` and set the
-two environment variables. Nothing in the server is Claude-specific.
+same way: have it run `npx -y certmate-mcp-server` and set the two environment
+variables. Nothing in the server is Claude-specific.
 
 ## Operating CertMate with an AI agent (scheduled jobs)
 
@@ -142,8 +152,8 @@ only if it must run deploy hooks, list DNS accounts, delete certificates, or rea
 ## Audit attribution
 
 So the audit trail can tell an agent's actions apart from a human operator's,
-give the MCP server a **dedicated, agent-flagged API key** rather than the legacy
-global bearer token:
+give the MCP server a **dedicated, agent-flagged API key** rather than the
+API Bearer Token:
 
 1. In CertMate, go to **Settings → API Keys**, create a key, and tick **AI agent
    key** (or send `"is_agent": true` to `POST /api/keys`). Give it the least role it needs,
@@ -155,7 +165,7 @@ Every certificate action the agent then takes is recorded with
 `actor.kind="agent"`, the key's stable id, and the per-process
 `X-CertMate-Agent-Session` the server sends — so you can later show exactly which
 certificate changes an AI agent made, under which identity, and grouped by run.
-The legacy global bearer token collapses every caller to `api_user` with no key
+The API Bearer Token collapses every caller to `api_user` with no key
 id and is recorded as `api_token`, not `agent`. The agent-session header is an
 informational claim and never by itself promotes a caller to `agent`.
 

@@ -23,6 +23,19 @@ from urllib.parse import urlparse
 from .constants import CERTIFICATE_FILES
 from .domain_paths import STORAGE_DOMAIN_RE, certificate_dir, reject_unsafe_domain
 from .redirect_guard import GuardedSession
+from .pinned_https import UnsafeDestination, refuse_metadata_endpoint
+from .secret_refs import resolve as resolve_secret_refs
+
+
+def _refuse_metadata_url(url, field):
+    """A configured backend URL is never a cloud-metadata or link-local
+    address. Defence in depth: the config is admin-only and refused in setup
+    mode, and the Vault/Infisical sessions already block cross-origin
+    redirects, but an internal address is otherwise allowed on purpose."""
+    try:
+        refuse_metadata_endpoint(url)
+    except UnsafeDestination as exc:
+        raise ValueError(f'{field}: {exc}') from exc
 
 logger = logging.getLogger(__name__)
 
@@ -118,11 +131,17 @@ def _aws_storage_auth(config, backend_name):
     return mode, key, secret, role_arn
 
 
-def _aws_storage_client(service, region, mode, key, secret, role_arn='', endpoint_url=None):
-    """Create an AWS client, refreshing STS credentials for an assumed role."""
+def _aws_storage_client(service, region, mode, key, secret, role_arn='', endpoint_url=None,
+                        client_config=None):
+    """Create an AWS client, refreshing STS credentials for an assumed role.
+
+    *client_config* (a botocore Config) reaches every client made here, the
+    STS one included: the credential check gives it its timeouts."""
     import boto3
 
-    options = {'region_name': region}
+    options: dict = {'region_name': region}
+    if client_config is not None:
+        options['config'] = client_config
     if mode == 'access_keys':
         options.update(aws_access_key_id=key, aws_secret_access_key=secret)
     service_options = {'endpoint_url': endpoint_url} if service == 's3' else {}
@@ -149,7 +168,8 @@ def _aws_storage_client(service, region, mode, key, secret, role_arn='', endpoin
         metadata=refresh(), refresh_using=refresh, method='sts-assume-role')
     session.set_config_variable('region', region)
     return boto3.Session(botocore_session=session).client(
-        service, region_name=region, **service_options)
+        service, region_name=region, **service_options,
+        **({'config': client_config} if client_config is not None else {}))
 
 
 def _is_transient(exc):
@@ -397,6 +417,21 @@ class CertificateStorageBackend(ABC):
     @abstractmethod
     def get_backend_name(self) -> str:
         """Get the name of this storage backend"""
+
+
+# The directory the web app serves to anyone, signed in or not: Flask's static
+# folder (modules/factory.py), which the image leaves writable by the app. A
+# certificate directory inside it would publish every private key at /static/.
+SERVED_STATIC_DIR = (Path(__file__).resolve().parents[2] / 'static').resolve()
+
+
+def publicly_served(path) -> bool:
+    """Is *path*, resolved, the served static directory or inside it?"""
+    try:
+        resolved = Path(path).resolve()
+    except (OSError, RuntimeError):
+        return False
+    return resolved == SERVED_STATIC_DIR or SERVED_STATIC_DIR in resolved.parents
 
 
 class LocalFileSystemBackend(CertificateStorageBackend):
@@ -1532,6 +1567,7 @@ class HashiCorpVaultBackend(CertificateStorageBackend):
         self.vault_token = (self.vault_token or '').strip()
         if not all([self.vault_url, self.vault_token]):
             raise ValueError("HashiCorp Vault backend requires vault_url and vault_token")
+        _refuse_metadata_url(self.vault_url, 'vault_url')
         
         self._client = None
         self._token_renewed_at = 0
@@ -1648,16 +1684,17 @@ class HashiCorpVaultBackend(CertificateStorageBackend):
     def _list_certificates_attempt(self) -> List[str]:
         client = self._get_client()
 
-        if self.engine_version == 'v2':
-            response = client.secrets.kv.v2.list_secrets(
-                path="certmate/certificates",
-                mount_point=self.mount_point
-            )
-        else:
-            response = client.secrets.kv.v1.list_secrets(
-                path="certmate/certificates",
-                mount_point=self.mount_point
-            )
+        kv = client.secrets.kv.v2 if self.engine_version == 'v2' else client.secrets.kv.v1
+        try:
+            response = kv.list_secrets(path="certmate/certificates", mount_point=self.mount_point)
+        except Exception as error:
+            # Vault answers 404 for a path nothing has been written under, which
+            # hvac raises as InvalidPath: a store with no certificate yet, not a
+            # failure. Matched by name, as in delete_certificate, so this does not
+            # import hvac where it is absent.
+            if type(error).__name__ == 'InvalidPath':
+                return []
+            raise
 
         return sorted(response.get('data', {}).get('keys', []))
     
@@ -1774,6 +1811,7 @@ class InfisicalBackend(CertificateStorageBackend):
         if not all([self.client_id, self.client_secret, self.project_id]):
             raise ValueError("Infisical backend requires client_id, client_secret, and project_id")
         self._require_https(self.site_url)
+        _refuse_metadata_url(self.site_url, 'site_url')
 
         self._client = None
         logger.info(f"InfisicalBackend initialized for project: {self.project_id}")
@@ -2222,6 +2260,12 @@ class StorageManager:
         """
         chosen = (storage_config.get('cert_dir') or '').strip()
         if chosen and chosen != self.DEFAULT_LOCAL_CERT_DIRNAME:
+            if publicly_served(chosen):
+                # The API refuses this; a settings file can still carry it
+                # (edited by hand, or restored). Never write keys there.
+                logger.error(f"cert_dir {chosen!r} is inside the directory served at /static/; "
+                             f"using {self._default_cert_dir} instead")
+                return self._default_cert_dir
             return Path(chosen)
         return self._default_cert_dir
 
@@ -2319,23 +2363,31 @@ class StorageManager:
                 self._backend = LocalFileSystemBackend(cert_dir)
                 
             elif backend_type == 'azure_keyvault':
-                config = storage_config.get('azure_keyvault', {})
+                # Resolve any <field>_file / <field>_env secret reference so a
+                # backend credential (the Vault token, the Azure client secret,
+                # ...) can live in a mounted file or an environment variable
+                # instead of as cleartext in settings.json, the same mechanism
+                # the DNS provider tokens and the OIDC client secret use. An
+                # unresolvable reference raises and is caught below as any other
+                # init failure: a loud fall back to local disk, surfaced on
+                # /health, never a silent empty credential.
+                config = resolve_secret_refs(storage_config.get('azure_keyvault', {}))
                 self._backend = AzureKeyVaultBackend(config)
                 
             elif backend_type == 'aws_secrets_manager':
-                config = storage_config.get('aws_secrets_manager', {})
+                config = resolve_secret_refs(storage_config.get('aws_secrets_manager', {}))
                 self._backend = AWSSecretsManagerBackend(config)
                 
             elif backend_type == 'hashicorp_vault':
-                config = storage_config.get('hashicorp_vault', {})
+                config = resolve_secret_refs(storage_config.get('hashicorp_vault', {}))
                 self._backend = HashiCorpVaultBackend(config)
                 
             elif backend_type == 'infisical':
-                config = storage_config.get('infisical', {})
+                config = resolve_secret_refs(storage_config.get('infisical', {}))
                 self._backend = InfisicalBackend(config)
 
             elif backend_type == 's3_compatible':
-                config = storage_config.get('s3_compatible', {})
+                config = resolve_secret_refs(storage_config.get('s3_compatible', {}))
                 self._backend = S3CompatibleBackend(config)
 
             else:

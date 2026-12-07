@@ -74,7 +74,7 @@ jobs:
       uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
 
     - name: Set up Python 3.12
-      uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97  # v7.0.0
+      uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
       with:
         python-version: '3.12'
 
@@ -82,15 +82,20 @@ jobs:
       uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
       with:
         path: ~/.cache/pip
-        key: ${{ runner.os }}-pip-${{ hashFiles('**/requirements*.txt') }}
+        key: ${{ runner.os }}-pip-${{ hashFiles('**/requirements*.txt', '**/requirements*.lock', '**/requirements*.constraints') }}
         restore-keys: |
           ${{ runner.os }}-pip-
 
-    - name: Install dependencies
+    - name: Install the locked set and the pinned tools
+      # This job runs on the self-hosted host, so what it installs runs on that
+      # host: pip, the locked set and the test requirements, all with
+      # --require-hashes, then the two clients without their dependencies (the
+      # typecheck job's sequence in ci.yml). The floating install of
+      # requirements.txt is ci.yml's `test` job, on a hosted runner.
       run: |
-        python -m pip install --upgrade pip
-        pip install -r requirements.txt
-        pip install -r requirements-test.txt
+        python -m pip install --require-hashes -r requirements-build.lock
+        pip install --require-hashes -r requirements.lock -r requirements-test.lock
+        pip install --no-deps --no-build-isolation -e ./clients/certmate-sdk -e ./clients/certmate-cli
 
     - name: Install Playwright Chromium
       # --with-deps installs the system libraries (libnss3, libasound2, ...)

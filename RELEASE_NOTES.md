@@ -4,6 +4,94 @@ One file per release, in [docs/releases/](docs/releases/). This page is
 generated from them by `scripts/build_release_index.py`; edit the release file,
 not this list.
 
+## v2.63.0 (the crypto report leaves private CAs and superseded certificates out of Chrome's P-256 CA count)
+
+[Read the notes](docs/releases/v2.63.0.md)
+
+## v2.62.0 (the crypto report names each certificate whose chain has a P-256 CA key, which Chrome blocks from 2027-03-15)
+
+[Read the notes](docs/releases/v2.62.0.md)
+
+## v2.61.1 (the image ships filelock 4.3.2, which fixes the 30 advisories published against 4.2.4)
+
+[Read the notes](docs/releases/v2.61.1.md)
+
+## v2.61.0 (CertMate's own CAs can sign with ML-DSA, and the readiness report calls a certificate quantum-safe only when its key and its signature both are)
+
+[Read the notes](docs/releases/v2.61.0.md)
+
+## v2.60.1 (an API key restricted to domains is judged on the name that is issued, and the health port answers whatever its other clients do)
+
+[Read the notes](docs/releases/v2.60.1.md)
+
+## v2.60.0 (overlapping listings no longer take the server down, and /health answers on a port no request can take)
+
+[Read the notes](docs/releases/v2.60.0.md)
+
+## v2.59.0 (acme-dns issues and renews again, and the interface says what each control does and what it found)
+
+[Read the notes](docs/releases/v2.59.0.md)
+
+## v2.58.0 (certbot gets certificates from CertMate's ACME server, the inventory counts the certificates CertMate manages, and a failed issuance says what to check)
+
+[Read the notes](docs/releases/v2.58.0.md)
+
+## v2.57.0 (a CA account's EAB key stays out of certbot's log, DNS accounts are no longer overwritten or deleted from under their certificates, and the dashboard says when it could not load)
+
+[Read the notes](docs/releases/v2.57.0.md)
+
+## v2.56.1 (nothing moves while a page loads, every text readable in both themes, and a DNS account without credentials is never used to issue)
+
+[Read the notes](docs/releases/v2.56.1.md)
+
+## v2.56.0 (ECDSA client certificates and CA, and what CertMate does with post-quantum cryptography)
+
+[Read the notes](docs/releases/v2.56.0.md)
+
+## v2.55.2 (four fixes to what CertMate writes: its logs, a restore, a certificate's record and the audit chain)
+
+[Read the notes](docs/releases/v2.55.2.md)
+
+## v2.55.1 (security updates for the image, and two fixes)
+
+[Read the notes](docs/releases/v2.55.1.md)
+
+## v2.55.0 (the renewal checks survive the clocks going back, and two certificates for one domain)
+
+[Read the notes](docs/releases/v2.55.0.md)
+
+## v2.54.0 (tls-alpn-01 in the ACME server)
+
+[Read the notes](docs/releases/v2.54.0.md)
+
+## v2.53.0 (certificates for IP addresses)
+
+[Read the notes](docs/releases/v2.53.0.md)
+
+## v2.52.1 (the ACME server, announced, and a round of dependency updates)
+
+[Read the notes](docs/releases/v2.52.1.md)
+
+## v2.52.0 (the trust store fix, and credentials that stay out of settings.json)
+
+[Read the notes](docs/releases/v2.52.0.md)
+
+## v2.51.2 (a pass over the web interface)
+
+[Read the notes](docs/releases/v2.51.2.md)
+
+## v2.51.1 (a security release: an unconfigured instance, and a read-only key, are held to what they should see)
+
+[Read the notes](docs/releases/v2.51.1.md)
+
+## v2.51.0 (a setup wizard that says what credential to create and which DNS providers this instance can use, and a Cloudflare wait of 20 seconds instead of 60)
+
+[Read the notes](docs/releases/v2.51.0.md)
+
+## v2.50.2 (an image without pip, a plain log that redacts, and documentation rewritten from the code)
+
+[Read the notes](docs/releases/v2.50.2.md)
+
 ## v2.50.1 (a client certificate renews with the country and state it was issued with)
 
 [Read the notes](docs/releases/v2.50.1.md)

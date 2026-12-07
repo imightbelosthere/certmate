@@ -1,6 +1,6 @@
 # Proveedores DNS
 
-<!-- CERTMATE-TRANSLATED-FROM f2105fc570be338c -->
+<!-- CERTMATE-TRANSLATED-FROM 960405878ffa9ca6 -->
 
 CertMate soporta una amplia gama de proveedores DNS para los desafíos Let's Encrypt DNS-01 mediante plugins de certbot individuales. La lista completa se encuentra en la tabla a continuación.
 
@@ -14,7 +14,7 @@ CertMate soporta una amplia gama de proveedores DNS para los desafíos Let's Enc
 | **AWS Route53** | `certbot-dns-route53` | Claves de acceso o cadena de credenciales AWS / rol IAM | Cloud principal | **Estable** |
 | **Azure DNS** | Hook propio de CertMate (`azure-mgmt-dns`) | Service Principal | Cloud principal | **Estable** |
 | **Google Cloud DNS** | `certbot-dns-google` | Service Account JSON | Cloud principal | **Estable** |
-| **PowerDNS** | `certbot-dns-powerdns` | URL API, Clave API | Empresa | **Instalación aparte** |
+| **PowerDNS** | Hook propio de CertMate (API de PowerDNS) | URL API, Clave API | Empresa | **Estable** |
 | **EfficientIP SOLIDserver** | script personalizado de API REST | Host, Credenciales API | Empresa | **Estable** |
 | **DNS Made Easy** | `certbot-dns-dnsmadeeasy` | Clave API, Secret Key | Empresa | **Estable** |
 | **NS1** | `certbot-dns-nsone` | Clave API | Empresa | **Estable** |
@@ -48,12 +48,12 @@ La última columna dice si la imagen de Docker puede usar el proveedor tal como 
 | --- | --- |
 | **Estable** | El plugin está fijado en `requirements.txt`, así que está en la imagen predeterminada. |
 | **Imagen extendida** | Fijado en `requirements-extended.txt`. Construye con `--build-arg EXTRA_REQUIREMENTS=requirements-extended.txt`. |
-| **Instalación aparte** | En ninguna imagen. Construye una imagen derivada que lo instale (abajo), en su propio entorno donde se indica. |
+| **Instalación aparte** | En ninguna imagen. Construye una imagen derivada que lo instale (abajo). |
 | **No disponible** | No existe un plugin utilizable para la pila soportada. CertMate se puede configurar para él, pero la emisión falla. |
 
 `Namecheap` es el no disponible: la única versión de `certbot-dns-namecheap` en PyPI es la 1.0.0, una alfa para Python 2.7-3.8 que no funciona con certbot 2 en Python 3.12. Para los dominios de Namecheap usa ACME-DNS o el script personalizado.
 
-`Scaleway` es una alfa (0.0.7, que declara soporte para Python 2.7), y `PowerDNS` necesita `dns-lexicon<=3.5.6`, que entra en conflicto con el resto del conjunto extendido, de ahí su propio entorno.
+`Scaleway` es una alfa (0.0.7, que declara soporte para Python 2.7).
 
 La imagen no tiene pip, así que un plugin instalado aparte va en una imagen derivada, que vuelve a poner pip solo para su propia construcción:
 
@@ -682,6 +682,14 @@ curl -X DELETE http://localhost:8000/api/dns/cloudflare/accounts/old-account \
 ### Compatibilidad con versiones anteriores
 
 Las configuraciones mono-cuenta existentes se migran automáticamente al formato multi-cuenta en el primer uso. No se requiere tiempo de inactividad ni migración manual.
+
+La misma carga hace además tres cosas una sola vez, cada una registrada en el log:
+
+- Se elimina una cuenta `default` vacía que una versión anterior creó para un proveedor sin credenciales ("Migrated from single-account configuration").
+- Una credencial guardada junto a las `accounts` de un proveedor (el campo de token único de la página de ajustes la ponía ahí) se mueve a la cuenta `default`, que es donde la lee la emisión. Una cuenta `default` que ya tiene credenciales propias nunca se sobrescribe: la credencial plana se queda donde está y un aviso nombra al proveedor.
+- Una cuenta `default` escrita solo con sus credenciales (así lo hace el asistente de configuración) recibe el nombre `Default <Provider> Account` y pasa a ser la cuenta predeterminada del proveedor si este no tiene ninguna.
+
+Los proveedores DNS siguen en Ajustes > DNS cuando HTTP-01 es el desafío predeterminado: un certificado puede elegir DNS-01 sea cual sea el predeterminado, y un wildcard tiene que hacerlo.
 
 ---
 

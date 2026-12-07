@@ -44,11 +44,21 @@ polling CT logs until you enable it.
 Each certificate is stored **once**, keyed by its SHA-256 fingerprint. One
 certificate served on many hosts is a single record with many endpoints.
 
-Issuing a certificate does not by itself write to the inventory. A certificate
-CertMate issued is recorded (`source=issued`, `managed`) when a discovery sweep
-probes the host of its managed domain and finds it served there, which needs
-discovery enabled and `include_managed` on; wildcard domains have no host to
-probe. **Adopt** marks the discovered record it started from as managed.
+The certificates CertMate holds are recorded too, read from disk: at startup,
+and when one is created or renewed (API contract 2.68). A renewal supersedes
+the record of the certificate it replaced. A discovery sweep records where each certificate it finds came from by its fingerprint, not
+by the host it was found at: `source=issued` for a certificate CertMate holds
+and obtained (the one it serves, or an earlier generation of its certbot
+lineage), `imported` for one it holds and was given (an external certificate,
+or an import not renewed yet), and `probed` for any other, at a managed host
+too. A certificate found at the host of a managed domain is `managed` and linked
+to that domain whoever issued it, which needs discovery enabled and
+`include_managed` on; wildcard domains have no host to probe. **Adopt** marks
+the discovered record it started from as managed.
+
+A record keeps the source it was first written with. Before this rule, a sweep
+recorded whatever it found at a managed host as `issued`, so a record from an
+earlier release can say `issued` of a certificate CertMate did not issue.
 
 ---
 
@@ -63,11 +73,18 @@ full structured metadata:
 - Full **issuer DN**
 - **Public-key** algorithm + size/curve (RSA / ECDSA / Ed25519 / Ed448 / DSA)
 - **Signature** algorithm
-- The served chain where the peer sends one **and the runtime can hand it
-  over** — the one in the image cannot, so there `chain` is the leaf alone and
-  `chain_available` is `false`. Read that field before concluding anything
-  from a one-entry chain: a server that omits its intermediate looks
-  identical.
+- The served chain, leaf first, with each certificate's subject, issuer,
+  fingerprint and key. Before API contract 2.83 the image's runtime (Python
+  3.12) could not hand the chain over, so `chain` was the leaf alone and
+  `chain_available` `false`; it now reads it. `chain_available` is still `false`
+  where the runtime cannot read it, and then a one-entry chain says nothing:
+  a server that omits its intermediate looks identical.
+
+The inventory keeps the CA certificates last seen above each certificate
+(`chain_cas`): from the served chain when discovery probes it, and from the
+`chain.pem` CertMate holds for a certificate it manages. The
+[crypto report](./api.md#cryptographic-readiness-report) reads them for
+[Chrome's P-256 CA rule](./post-quantum.md#chromes-p-256-ca-rule).
 
 It intentionally does **not** validate PKI trust, so it still fully describes an
 expired, self-signed, or hostname-mismatched certificate — a `validation` block
@@ -86,9 +103,9 @@ asks the issuer:
    says it does not know the certificate. Let's Encrypt turned OCSP off in 2025,
    so for its certificates the CRL is the only source.
 
-The issuer certificate comes from the served chain when the Python runtime can
-hand it over (the one in the image cannot, so in practice this is the next
-route) and otherwise from the certificate's AIA `caIssuers` URL. It must have
+The issuer certificate comes from the served chain when the server sends it
+(the image reads it since API contract 2.83) and otherwise from the
+certificate's AIA `caIssuers` URL. It must have
 actually signed the certificate either way.
 
 An answer counts only if it is **verified**. An OCSP response has to be signed
@@ -133,7 +150,7 @@ A record carries:
 | `key` | `{type, size, curve}` |
 | `signature_algorithm` | |
 | `san_dns` | DNS SANs |
-| `source` | `issued` \| `probed` \| `ct-log`. The schema also accepts `imported`, but nothing writes it today |
+| `source` | `issued` \| `imported` \| `probed` \| `ct-log`, decided by the fingerprint (see [How it fits together](#how-it-fits-together)) |
 | `managed` | whether CertMate manages it, with `managed_domain` linking it |
 | `first_seen` / `last_seen` | |
 | `endpoints[]` | every `host:port` it was observed at, each with its own first/last-seen |
@@ -235,8 +252,9 @@ truncation is logged, and the next run picks up what was left.
 
 ## The Inventory dashboard
 
-`/inventory` shows every certificate in the inventory in two groups —
-**Issued by CertMate** and **Discovered / unmanaged** — with columns for
+`/inventory` shows every certificate in the inventory in two groups:
+**Managed by CertMate**, found at the host of a domain CertMate manages,
+whoever issued it, and **Discovered / unmanaged**. The columns are
 subject/SAN, issuer, expiry (days remaining + status colour), key
 algorithm/size, source, and endpoints. Filter by group, source, expiry, or free
 text. Click a column header to sort by it, and again to reverse: expiry sorts by
@@ -244,9 +262,13 @@ the date, key size numerically, endpoints by how many there are, and a
 certificate with nothing in that column (no issuer, no key) goes to the bottom
 either way. Until you click one, the list keeps the order the API returns. A
 certificate seen on several endpoints shows the first and `+N`; hover it to list
-every one. Summary cards give an **expiry forecast** (expired / within 7 / 30 / 90
-days) across *everything*, not just issued certs, plus a count of certificates
-a verified answer says are **revoked**. Each row shows its revocation answer
+every one. Summary cards count *everything*, not just issued certs: managed and
+discovered, **expired**, **renewal overdue**, **renewal due** and **valid**, by
+the same renewal rule as the row badges and the expiry filter (hover a card for
+the rule), plus the certificates a verified answer says are **revoked**. Each card
+is a button: it sets the filters to what it counts, so the list shows as many
+rows as the card says. The API's `summary.expiry` still carries the calendar
+forecast (expired / within 7 / 30 / 90 days). Each row shows its revocation answer
 under the expiry badge; a certificate that could not be checked says so in grey
 and gives the reason on hover, rather than looking fine.
 
@@ -292,10 +314,14 @@ public-key algorithm/size and signature algorithm, and classifies each as
 **weak** / **acceptable** / **modern**, with **pqc** reserved for post-quantum
 algorithms and **unknown** for anything it does not recognise, flagging everything classically
 quantum-vulnerable. It maps legacy assets against published deprecation guidance
-(informational) — the prerequisite for crypto-agility planning and, in the EU, a
-crypto-inventory obligation. See also [Compliance](./compliance.md).
+(informational): NIST IR 8547 (Final, October 2026) deprecates RSA, ECDSA and EdDSA
+after 2030 and disallows them after 2035. An algorithm the report does not recognise
+is counted as such (`quantum_vulnerability_unknown`), never as quantum-safe. ML-DSA keys and
+signatures are **pqc**; a certificate is quantum-safe only when its key and its signature both
+are, and a mixed one is flagged with the classical part named in its `detail`. See also
+[Compliance](./compliance.md).
 
-The classification is **data-driven**: a new algorithm (e.g. ML-DSA,
+The classification is **data-driven**: a new algorithm (e.g. SLH-DSA,
 composite/hybrid) is added by extending a table in
 `modules/core/crypto_report.py`, without touching the reporting logic. The
 tables are Python constants, so it still takes a code change and a release. This is framed strictly as
@@ -643,12 +669,16 @@ subject/SAN falls within their `allowed_domains`.
 observed for it. The certificate itself is not touched — CertMate only forgets
 that it saw it — so this is how you clean up after a mistaken scan, a
 decommissioned host, or a name that was never yours. The **Forget** button on
-each inventory row does the same thing.
+each discovered row does the same thing. A managed row has no Forget button
+while CertMate holds a certificate for its domain: those records are written at
+startup and on each issuance or renewal, and by a scan only where discovery
+finds one served, so a forgotten one could leave the Managed count short until
+then. A managed row whose certificate was deleted from CertMate keeps Forget,
+since nothing else removes it.
 
-It forgets an observation; it is not a blocklist. If the domain is still in the
-discovery configuration the certificate will be recorded again on the next
-sweep, so remove it from **Discovery configuration** first when the intent is
-"stop looking at this".
+It forgets an observation; it is not a blocklist. A later discovery sweep or
+CT-log poll that finds the certificate again records it again, so change
+**Discovery configuration** first when the intent is "stop looking at this".
 
 ---
 

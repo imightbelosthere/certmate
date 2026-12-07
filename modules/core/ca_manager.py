@@ -4,10 +4,13 @@ Handles different CA providers including Let's Encrypt, DigiCert, and Private CA
 """
 
 import logging
+import os
 import tempfile
 from typing import Dict, Any, Optional, Tuple
 from pathlib import Path
 from .domain_paths import certificate_dir
+from .secret_refs import SecretReferenceError, has_value, resolve_field
+from .utils import create_eab_config, is_ip_identifier
 
 logger = logging.getLogger(__name__)
 
@@ -312,6 +315,38 @@ class CAManager:
             raise ValueError(f"{ca_info['name']} ACME URL not configured")
         return ca_info['staging_url' if staging else 'production_url']
     
+    def provider_for_directory(self, url: str) -> str | None:
+        """The CA provider whose pinned directory is ``url``, or None.
+
+        Only a directory the registry fixes names its CA with certainty: one
+        an account supplies (``private_ca``, ``requires_acme_url``) or may
+        override (DigiCert's regional directory) says nothing about which
+        provider an old certificate came from, so those are not matched.
+
+        Every production directory is checked before any staging one, so the
+        dedicated ``letsencrypt_staging`` entry keeps its own directory, and a
+        provider whose staging directory has no entry of its own (Google's)
+        is still named by it.
+        """
+        wanted = (url or '').strip().rstrip('/')
+        if not wanted:
+            return None
+        pinned = [(key, info) for key, info in self.ca_providers.items()
+                  if key != 'private_ca' and not info.get('requires_acme_url')
+                  and not info.get('accepts_account_directory')]
+        for field in ('production_url', 'staging_url'):
+            for key, info in pinned:
+                if (info.get(field) or '').rstrip('/') == wanted:
+                    return key
+        return None
+
+    def directory_is_staging(self, ca_provider: str, url: str) -> bool:
+        """Whether ``url`` is the staging directory of ``ca_provider`` and not its production one."""
+        info = self.ca_providers.get(ca_provider) or {}
+        wanted = (url or '').strip().rstrip('/')
+        return ((info.get('staging_url') or '').rstrip('/') == wanted
+                and (info.get('production_url') or '').rstrip('/') != wanted)
+
     def requires_eab(self, ca_provider: str) -> bool:
         """Check if CA provider requires External Account Binding"""
         if ca_provider not in self.ca_providers:
@@ -343,8 +378,20 @@ class CAManager:
             return None, None
 
         account_config = account_config or {}
-        eab_key_id = account_config.get('eab_kid') or account_config.get('eab_key_id', '')
-        eab_hmac_key = account_config.get('eab_hmac') or account_config.get('eab_hmac_key', '')
+        # A field may name where its value lives (`eab_hmac_env`, `eab_hmac_file`), as DNS
+        # accounts do; it is read here, on a copy of nothing, and never put back in settings.
+        def field(*names):
+            for name in names:
+                try:
+                    value = resolve_field(account_config, name)
+                except SecretReferenceError as error:
+                    raise ValueError(f"EAB credential not usable for CA provider '{ca_provider}': {error}") from error
+                if value:
+                    return value
+            return ''
+
+        eab_key_id = field('eab_kid', 'eab_key_id')
+        eab_hmac_key = field('eab_hmac', 'eab_hmac_key')
 
         if not eab_key_id or not eab_hmac_key:
             if self.requires_eab(ca_provider):
@@ -362,22 +409,50 @@ class CAManager:
 
         return eab_key_id, eab_hmac_key
     
+    @staticmethod
+    def _trust_bundle_dir() -> Path:
+        """A confined directory for the trust bundle, under the certificate
+        tree rather than the shared /tmp. Falls back to the system temp only
+        when the cert tree cannot be written."""
+        base = Path(os.getenv('CERTMATE_CERT_DIR', 'certificates')) / '.ca-bundles'
+        try:
+            base.mkdir(parents=True, exist_ok=True)
+            return base
+        except OSError:
+            return Path(tempfile.gettempdir())
+
     def create_ca_trust_bundle(self, ca_provider: str, account_config: Dict[str, Any] = None) -> Optional[str]:
-        """Create CA trust bundle file for private CAs"""
+        """Materialise a private CA's trust bundle as a file for REQUESTS_CA_BUNDLE.
+
+        The content is validated as PEM certificates before it is written, so a
+        value that is not a certificate (a stray config fragment, a key) fails
+        here with a clear message instead of making certbot reject the bundle
+        later. The file is written 0600 inside the certificate tree, not the
+        world-shared /tmp."""
         if ca_provider != 'private_ca' or not account_config:
             return None
-        
+
         ca_cert_content = account_config.get('ca_cert', '')
         if not ca_cert_content:
             logger.warning("No CA certificate provided for private CA")
             return None
-        
-        # Create temporary file for CA certificate
+
+        from cryptography import x509
         try:
-            with tempfile.NamedTemporaryFile(mode='w', suffix='.pem', delete=False) as f:
-                f.write(ca_cert_content)
-                f.flush()
-                return f.name
+            certs = x509.load_pem_x509_certificates(ca_cert_content.encode()
+                                                    if isinstance(ca_cert_content, str) else ca_cert_content)
+            if not certs:
+                raise ValueError('no certificate found')
+        except (ValueError, TypeError) as e:
+            logger.error(f"ca_cert is not a PEM certificate bundle, refusing to write it: {e}")
+            return None
+
+        try:
+            fd, name = tempfile.mkstemp(suffix='.pem', dir=str(self._trust_bundle_dir()))
+            with os.fdopen(fd, 'w') as f:
+                f.write(ca_cert_content if isinstance(ca_cert_content, str)
+                        else ca_cert_content.decode())
+            return name
         except Exception as e:
             logger.error(f"Failed to create CA trust bundle: {e}")
             return None
@@ -389,10 +464,21 @@ class CAManager:
                             key_type: Optional[str] = None,
                             key_size: Optional[int] = None,
                             elliptic_curve: Optional[str] = None,
-                            acme_profile: str | None = None) -> tuple:
+                            acme_profile: str | None = None,
+                            identifier: str | None = None,
+                            temp_files: list | None = None) -> tuple:
         """Build certbot command with CA-specific parameters.
 
         Args:
+            identifier: What the certificate is for, when it is not ``domain``
+                (#854): the host a certificate named apart from its domain is
+                served at, or the address of an IP certificate (#1130). An
+                address goes in ``--ip-address`` (``-d`` is for DNS names), a
+                host in ``-d``. ``domain`` is the certificate's name either
+                way, and stays ``--cert-name`` and the per-domain config dir.
+                For an address the caller forces the short-lived profile
+                (passed as ``acme_profile``) and HTTP-01, the only ones Let's
+                Encrypt issues an IP certificate with.
             key_type: Optional 'rsa' or 'ecdsa'. When omitted, no
                 ``--key-type`` flag is emitted and certbot picks its own
                 default (currently RSA-2048) — this preserves the
@@ -406,6 +492,12 @@ class CAManager:
                 come back as another kind of certificate. The renewal
                 configuration is softened to preferred afterwards
                 (modules/core/acme_profiles.py).
+            temp_files: The list the caller removes when certbot is done. A
+                CA account with EAB needs one: the pair goes to certbot in a
+                0600 config file (``-c``), never on the command line, because
+                certbot writes its whole command line to its own log at the
+                start of every run (#1461). The file is appended here as soon
+                as it exists.
 
         Returns:
             Tuple of (certbot_cmd list, extra_env dict) — extra_env contains
@@ -424,8 +516,16 @@ class CAManager:
             '--email', email,
             '--cert-name', domain,
             '--server', acme_url,
-            '-d', domain
         ]
+
+        # The identifier: an IP goes in --ip-address (#1130), a DNS name in -d.
+        # `domain` is always the lineage name, so --cert-name above is correct
+        # for both; only what the CA is asked for differs from it.
+        identifier = identifier or domain
+        if is_ip_identifier(identifier):
+            certbot_cmd.extend(['--ip-address', identifier])
+        else:
+            certbot_cmd.extend(['-d', identifier])
 
         # Add SAN domains
         if san_domains:
@@ -454,13 +554,20 @@ class CAManager:
             ])
 
         # Add EAB credentials if required — or optionally configured for
-        # a private CA whose ACME server enforces account binding.
+        # a private CA whose ACME server enforces account binding. In a config
+        # file, not on argv: certbot logs its argv ("Arguments: [...]") to
+        # <cert>/logs/letsencrypt.log on every run, failed ones included, and
+        # the key piled up there and in every rotated copy (#1461). The file's
+        # contents are never logged; certbot reads both values from it.
         eab_key_id, eab_hmac_key = self.get_eab_credentials(ca_provider, account_config)
         if eab_key_id and eab_hmac_key:
-            certbot_cmd.extend([
-                '--eab-kid', eab_key_id,
-                '--eab-hmac-key', eab_hmac_key
-            ])
+            if temp_files is None:
+                raise ValueError(
+                    "build_certbot_command needs temp_files for a CA account with EAB: "
+                    "the credentials file it writes must have an owner that removes it")
+            eab_config = create_eab_config(eab_key_id, eab_hmac_key)
+            temp_files.append(str(eab_config))
+            certbot_cmd.extend(['-c', str(eab_config)])
 
         # Add CA bundle for private CAs (pass via extra_env, not os.environ)
         if ca_provider == 'private_ca':
@@ -494,8 +601,11 @@ class CAManager:
         
         # Check required fields based on CA provider
         if ca_info['requires_eab']:
-            has_kid = config.get('eab_key_id') or config.get('eab_kid')
-            has_hmac = config.get('eab_hmac_key') or config.get('eab_hmac')
+            # has_value, so an EAB given by reference (`eab_hmac_file`,
+            # `eab_hmac_env`) counts as get_eab_credentials reads it. The
+            # literal-only test refused an account issuance could use.
+            has_kid = has_value(config, 'eab_key_id') or has_value(config, 'eab_kid')
+            has_hmac = has_value(config, 'eab_hmac_key') or has_value(config, 'eab_hmac')
             if not has_kid or not has_hmac:
                 return False, f"{ca_info['name']} requires EAB Key ID and HMAC Key"
 

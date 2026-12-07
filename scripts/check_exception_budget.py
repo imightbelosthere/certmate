@@ -186,7 +186,48 @@ GENERAL_LIMIT = 10
 # (#666). Neither call can raise: _save_metadata returns a bool and logs.
 # 420 -> 419: the dead _atomic_binary_copy (no callers; its docstring still
 # claimed the renew path used it) went, and its broad handler with it.
-TOTAL_LIMIT = 418
+# 417 -> 418 on 2026-11-11, for Test Connection telling the truth (#1422). It
+# does not log, and it re-raises everything but the one case it exists for:
+#
+#   modules/core/storage_backends.py  HashiCorpVaultBackend._list_certificates_attempt.
+#                             Vault answers 404 for a path nothing has been
+#                             written under, which hvac raises as InvalidPath:
+#                             an empty store, not a failure. The Test endpoint
+#                             now asks this attempt instead of the forgiving
+#                             list_certificates(), so without the handler every
+#                             new, healthy Vault failed its test. It cannot be
+#                             narrowed by importing hvac.exceptions (see
+#                             _looks_absent in that file: hvac is optional and
+#                             the offline suite runs without it), so it matches
+#                             the class by name and re-raises anything else.
+# 418 -> 419 on 2026-11-19, for a settings save that was written answering
+# that it was (UX perception audit P19, review of #1511 B15). It logs the
+# class and returns:
+#
+#   modules/core/settings.py  not_in_effect_after_write. Both settings routes
+#                             call it after the write succeeded, to say which
+#                             values written are not the ones in effect. An
+#                             error of any class there turned the answer into
+#                             a 500 "Failed to update settings" over a save
+#                             that had been written (measured with a secret
+#                             reference that was not UTF-8). The read-back
+#                             catches what it foresees itself; this handler is
+#                             for the rest, and lists every value written as
+#                             unchecked, which is true.
+# 419 -> 420 on 2026-11-19, for a credential check that could not run answering
+# that it failed (UX perception audit P39, review of #1511 B17). It logs the
+# class and returns:
+#
+#   modules/core/account_checks.py  run_check. The check endpoints and every
+#                             save asked with ?check=1 go through it. A value
+#                             a check did not foresee (an assume_role_arn of
+#                             123 raised AttributeError in _aws_storage_auth)
+#                             turned the answer into a 500, while the API and
+#                             the commit say a check that cannot run is a
+#                             failed check. Each check catches what it
+#                             foresees in its own words; this handler is for
+#                             the rest, and answers the class only.
+TOTAL_LIMIT = 420
 
 # Broad handlers that neither record the failure nor carry a comment saying why
 # silence is correct. This is the tractable half of #671: `except Exception` is
@@ -216,7 +257,7 @@ UNACCOUNTED_LIMIT = 0
 
 # Files already over GENERAL_LIMIT, with what they measure today.
 BUDGET = {
-    'modules/core/storage_backends.py': 64,
+    'modules/core/storage_backends.py': 65,
     'modules/core/certificates.py': 43,
     'modules/core/file_operations.py': 16,
     'modules/web/misc_routes.py': 16,
@@ -227,7 +268,7 @@ BUDGET = {
     'modules/api/client_certificates.py': 13,
     'modules/core/client_certificates.py': 12,
     'modules/core/private_ca.py': 11,
-    'modules/core/settings.py': 11,
+    'modules/core/settings.py': 12,
 }
 
 

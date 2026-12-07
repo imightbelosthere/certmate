@@ -1,39 +1,69 @@
 {% extends "base.html" %}
+{% from "partials/_page_header.html" import page_header %}
 {% block title %}CertMate - Crypto Readiness Report{% endblock %}
 {% block head %}
 <style>
     /* Print-to-PDF: drop the app chrome and colour backgrounds so the report
-       prints as a clean standalone document. */
+       prints as a clean standalone document. The page's card prints as a
+       plain sheet: no background, shadow, rounded corners or inset. */
     @media print {
         nav, #bottomTabBar, .no-print { display: none !important; }
         body { background: #fff !important; }
         main { padding: 0 !important; }
+        #reportRoot .report-card { background: transparent !important; box-shadow: none !important; border-radius: 0 !important; }
+        #reportRoot .report-sheet { padding: 0 !important; }
     }
 </style>
 {% endblock %}
 {% block content %}
-<div class="max-w-5xl mx-auto py-6 px-4 sm:px-6 lg:px-8" id="reportRoot">
+<div class="max-w-7xl mx-auto py-6 px-4 sm:px-6 lg:px-8" id="reportRoot">
+    <!-- The frame of every page (#1511, P67): one card, the breadcrumb and the
+         actions in its header. The header is not printed (no-print), and the
+         card prints as a plain sheet: see the print rule above. The
+         breadcrumb is the way back to Inventory, which opens this page in a
+         tab of its own. -->
+    <div class="report-card bg-surface shadow-card rounded-xl">
+    {% call(slot) page_header('Crypto readiness report', parent=('Inventory', '/inventory'), extra='no-print') %}{% if slot == 'actions' %}
+        <div class="flex flex-wrap items-center gap-2">
+            <a id="reportCsv" href="/api/inventory/crypto-report?format=csv&amp;include_superseded=false" class="btn btn-secondary btn-sm"><i aria-hidden="true" class="fas fa-file-csv mr-1"></i>CSV</a>
+            <a id="reportJson" href="/api/inventory/crypto-report?include_superseded=false" target="_blank" rel="noopener" class="btn btn-secondary btn-sm"><i aria-hidden="true" class="fas fa-file-code mr-1"></i>JSON</a>
+            <button type="button" data-click="print" class="btn btn-primary btn-sm"><i aria-hidden="true" class="fas fa-print mr-1"></i>Print / Save as PDF</button>
+        </div>
+    {% endif %}{% endcall %}
+    <div class="report-sheet px-6 py-6">
 
-    <div class="flex items-center justify-between flex-wrap gap-2 mb-4">
-        <div>
-            <h1 class="text-xl font-semibold text-foreground">Cryptographic Readiness Report</h1>
-            <p class="text-xs text-muted" id="reportMeta">Generating…</p>
-        </div>
-        <div class="flex items-center gap-2 no-print">
-            <a href="/api/inventory/crypto-report?format=csv" class="px-3 py-1.5 text-xs bg-surface-2 text-muted rounded-lg hover:bg-gray-200 dark:hover:bg-gray-600 transition"><i class="fas fa-file-csv mr-1"></i>CSV</a>
-            <a href="/api/inventory/crypto-report" target="_blank" rel="noopener" class="px-3 py-1.5 text-xs bg-surface-2 text-muted rounded-lg hover:bg-gray-200 dark:hover:bg-gray-600 transition"><i class="fas fa-file-code mr-1"></i>JSON</a>
-            <button type="button" data-click="print" class="px-3 py-1.5 text-xs bg-primary text-white rounded-lg hover:opacity-90 transition"><i class="fas fa-print mr-1"></i>Print / Save as PDF</button>
-        </div>
+    <div class="mb-4">
+        <h1 class="text-xl font-semibold text-foreground">Cryptographic Readiness Report</h1>
+        <p class="text-xs text-muted" id="reportMeta">Generating…</p>
     </div>
 
+    <!-- Server certificates only: the inventory holds what CertMate manages,
+         what discovery probed on TLS endpoints and what the CT log showed.
+         Client certificates are kept apart and were never counted here, while
+         this sentence said "every certificate" (P44). -->
     <p class="text-xs text-muted mb-4">
-        Inventory of every managed and discovered certificate by public-key and
-        signature algorithm, classified for crypto-agility planning. Informational
-        only — this does not change certificate issuance.
+        The server certificates in the Inventory, managed and discovered, by public-key
+        and signature algorithm, classified for crypto-agility planning. Client
+        certificates are not in this report. Informational only: this does not
+        change certificate issuance.
     </p>
 
+    <!-- The report body is drawn in one go from one response, and stays
+         `invisible` until then ("Generating…" above says it is coming). Shown
+         empty, its headings and tables were pushed down twice as the summary
+         and the breakdowns filled in. -->
+    <div id="reportBody" class="invisible">
     <!-- Summary -->
-    <div class="grid grid-cols-2 md:grid-cols-5 gap-3 mb-6" id="reportSummary"></div>
+    <div class="grid grid-cols-2 md:grid-cols-5 gap-3 mb-4" id="reportSummary"></div>
+
+    <!-- What each class present means: the API's note for it (NIST IR 8547
+         dates for RSA, ECDSA and EdDSA). The API sent it with every asset and
+         the page showed none of it, so "acceptable" had no meaning (P44). -->
+    <dl class="text-xs mb-6 space-y-1" id="reportClasses"></dl>
+
+    <!-- Chrome's P-256 CA rule (2027-03-15): a fact about the CAs above a
+         certificate, not about its own key, so it has its own line. -->
+    <p class="text-xs mb-6" id="reportChrome"></p>
 
     <!-- Breakdown tables -->
     <div class="grid md:grid-cols-2 gap-6 mb-6">
@@ -57,6 +87,7 @@
                     <th class="text-left font-medium px-3 py-2">Key</th>
                     <th class="text-left font-medium px-3 py-2">Signature</th>
                     <th class="text-left font-medium px-3 py-2">Class</th>
+                    <th class="text-left font-medium px-3 py-2">P-256 CA in chain</th>
                     <th class="text-left font-medium px-3 py-2">Managed</th>
                     <th class="text-left font-medium px-3 py-2">Note</th>
                 </tr>
@@ -64,6 +95,9 @@
             <tbody id="reportAssets"></tbody>
         </table>
     </div>
+    </div><!-- /#reportBody -->
+    </div><!-- /.report-sheet -->
+    </div><!-- /.report-card -->
 </div>
 
 <script nonce="{{ csp_nonce }}">
@@ -75,17 +109,61 @@
         });
     };
     function el(id) { return document.getElementById(id); }
+    // The colours Inventory gives the same numbers (inventory.html,
+    // data-nonzero; #939). Acceptable is the normal state of an RSA or ECDSA
+    // estate and is not coloured: in amber, 14 ordinary P-256 certificates
+    // read as 14 warnings next to an Inventory that showed them neutral (P44).
     var CLASS_COLOR = {
         weak: 'text-danger-fg',
-        acceptable: 'text-warning-fg',
+        acceptable: 'text-foreground',
         modern: 'text-success-fg',
         pqc: 'text-indigo-600 dark:text-indigo-400',
         unknown: 'text-muted'
     };
-    function card(label, value, cls) {
+    // The order the classes are explained in: worst first.
+    var CLASS_ORDER = ['weak', 'unknown', 'acceptable', 'modern', 'pqc'];
+    // A count earns its colour only when it is not zero: "Weak 0" is not an
+    // alarm and "Modern 0" is not good news.
+    function card(label, value, earned) {
+        var cls = (value && earned) ? earned : 'text-foreground';
         return '<div class="bg-surface border border-border rounded-lg px-4 py-3">'
             + '<div class="text-xs text-muted">' + esc(label) + '</div>'
-            + '<div class="text-2xl font-semibold ' + (cls || 'text-foreground') + '">' + esc(value) + '</div></div>';
+            + '<div class="text-2xl font-semibold ' + cls + '">' + esc(value) + '</div></div>';
+    }
+    // One line per class the report holds, with the note the API gives it.
+    function classNotes(assets, counts) {
+        var notes = {};
+        assets.forEach(function (a) {
+            if (a.classification && a.deprecation && !notes[a.classification]) { notes[a.classification] = a.deprecation; }
+        });
+        return CLASS_ORDER.filter(function (k) { return counts[k] && notes[k]; }).map(function (k) {
+            return '<div class="flex flex-wrap gap-x-2"><dt class="font-medium ' + CLASS_COLOR[k] + '">'
+                + esc(k) + ' (' + esc(counts[k]) + ')</dt><dd class="text-muted">' + esc(notes[k]) + '</dd></div>';
+        }).join('');
+    }
+    // null: no CA certificate was seen above it; []: none of them is P-256. A P-256
+    // CA under a private root is named, but not in red: the rule does not reach it.
+    function p256Cell(cas, isPrivate) {
+        if (cas == null) { return '<span class="text-muted">not seen</span>'; }
+        if (!cas.length) { return 'No'; }
+        if (isPrivate) { return '<span class="text-muted">' + esc(cas.join(', ')) + ' (private CA, not affected)</span>'; }
+        return '<span class="font-medium text-danger-fg">' + esc(cas.join(', ')) + '</span>';
+    }
+    function chromeLine(rep, assets) {
+        var hit = assets.filter(function (a) { return a.chrome_p256_ca_note && !a.p256_ca_private; })[0];
+        var priv = rep.chrome_p256_ca_private || 0;
+        var unknown = rep.chrome_p256_ca_unknown || 0;
+        var parts = [];
+        if (hit) { parts.push('<span class="font-medium text-danger-fg">P-256 CA in chain (' + esc(rep.chrome_p256_ca) + ')</span> <span class="text-muted">' + esc(hit.chrome_p256_ca_note) + '</span>'); }
+        if (priv) { parts.push('<span class="text-muted">' + esc(priv) + ' certificate' + (priv === 1 ? ' has' : 's have') + ' a P-256 CA key in a chain to a private root, which the rule does not reach (checked against Mozilla\'s root store, which holds nearly the same roots as Chrome\'s).</span>'); }
+        if (unknown) { parts.push('<span class="text-muted">' + esc(unknown) + ' certificate' + (unknown === 1 ? ' has' : 's have') + ' no CA certificate seen above ' + (unknown === 1 ? 'it' : 'them') + ', so the P-256 CA rule cannot be judged for ' + (unknown === 1 ? 'it' : 'them') + '.</span>'); }
+        return parts.join('<br>');
+    }
+    function meta(rep) {
+        var when = (window.CertMate && CertMate.formatDateTime) ? CertMate.formatDateTime(rep.generated_at) : '';
+        var count = (rep.total || 0) + ' server certificate' + (rep.total === 1 ? '' : 's');
+        return (when ? 'Generated ' + when + ' · ' : '') + count
+            + (superseded ? ', superseded ones included' : ', superseded ones left out');
     }
     function kvRows(obj) {
         var keys = Object.keys(obj || {});
@@ -95,31 +173,44 @@
                 + '</td><td class="px-3 py-1.5 text-right font-medium">' + esc(obj[k]) + '</td></tr>';
         }).join('');
     }
-    fetch('/api/inventory/crypto-report', { headers: { 'Content-Type': 'application/json' }, credentials: 'same-origin' })
+    // Superseded certificates are left out, as Inventory leaves them out by default:
+    // a renewed certificate is not counted twice. ?include_superseded=true keeps them.
+    var superseded = new URLSearchParams(window.location.search).get('include_superseded') === 'true';
+    var query = superseded ? '' : 'include_superseded=false';
+    el('reportCsv').href = '/api/inventory/crypto-report?format=csv' + (query ? '&' + query : '');
+    el('reportJson').href = '/api/inventory/crypto-report' + (query ? '?' + query : '');
+    fetch('/api/inventory/crypto-report' + (query ? '?' + query : ''), { headers: { 'Content-Type': 'application/json' }, credentials: 'same-origin' })
         .then(function (r) { return r.ok ? r.json() : Promise.reject(r.status); })
         .then(function (rep) {
-            el('reportMeta').textContent = 'Generated ' + (rep.generated_at || '') + ' · ' + rep.total + ' certificates';
+            el('reportMeta').textContent = meta(rep);
             var c = rep.by_classification || {};
             el('reportSummary').innerHTML =
                 card('Total', rep.total || 0)
                 + card('Weak', c.weak || 0, CLASS_COLOR.weak)
-                + card('Acceptable', c.acceptable || 0, CLASS_COLOR.acceptable)
+                + card('Acceptable', c.acceptable || 0)
                 + card('Modern', c.modern || 0, CLASS_COLOR.modern)
-                + card('Quantum-vulnerable', rep.quantum_vulnerable || 0, 'text-warning-fg');
+                + card('Quantum-vulnerable', rep.quantum_vulnerable || 0, 'text-warning-fg')
+                + (rep.quantum_vulnerability_unknown
+                    ? card('Not recognised', rep.quantum_vulnerability_unknown, 'text-muted') : '')
+                + card('P-256 CA in chain', rep.chrome_p256_ca || 0, 'text-danger-fg');
             el('byKey').innerHTML = kvRows(rep.by_key_algorithm);
             el('bySig').innerHTML = kvRows(rep.by_signature_algorithm);
             var assets = rep.assets || [];
+            el('reportClasses').innerHTML = classNotes(assets, c);
+            el('reportChrome').innerHTML = chromeLine(rep, assets);
             el('reportAssets').innerHTML = assets.length ? assets.map(function (a) {
                 var key = (a.key_algorithm || '?') + (a.key_curve ? ' ' + a.key_curve : (a.key_size ? ' ' + a.key_size : ''));
                 return '<tr class="border-t border-border">'
-                    + '<td class="px-3 py-1.5">' + esc(a.subject_cn || '(no CN)') + '</td>'
+                    + '<td class="px-3 py-1.5">' + esc(a.name || a.subject_cn || '(no name)') + '</td>'
                     + '<td class="px-3 py-1.5">' + esc(key) + '</td>'
                     + '<td class="px-3 py-1.5 text-xs">' + esc(a.signature_algorithm || '—') + '</td>'
                     + '<td class="px-3 py-1.5 font-medium ' + (CLASS_COLOR[a.classification] || '') + '">' + esc(a.classification) + '</td>'
+                    + '<td class="px-3 py-1.5 text-xs">' + p256Cell(a.p256_ca_in_chain, a.p256_ca_private) + '</td>'
                     + '<td class="px-3 py-1.5">' + (a.managed ? 'Yes' : 'No') + '</td>'
                     + '<td class="px-3 py-1.5 text-xs text-muted">' + esc(a.detail || '') + '</td>'
                     + '</tr>';
-            }).join('') : '<tr><td colspan="6" class="px-3 py-6 text-center text-muted">Inventory is empty.</td></tr>';
+            }).join('') : '<tr><td colspan="7" class="px-3 py-6 text-center text-muted">Inventory is empty.</td></tr>';
+            el('reportBody').classList.remove('invisible');
         })
         .catch(function (err) { el('reportMeta').textContent = 'Failed to load report (' + esc(err) + ').'; });
 }());

@@ -1,6 +1,6 @@
 # Deploy Hooks
 
-<!-- CERTMATE-TRANSLATED-FROM 0d31dc7a82589489 -->
+<!-- CERTMATE-TRANSLATED-FROM c9188d009c7fdde1 -->
 
 Cierra [#117](https://github.com/fabriziosalmi/certmate/issues/117).
 
@@ -112,6 +112,7 @@ Cada invocación define estas variables en el entorno del proceso del hook:
 | Variable | Valor de ejemplo |
 |---|---|
 | `CERTMATE_DOMAIN` | `api.example.com` |
+| `CERTMATE_HOST` | `api.example.com`, dónde se sirve el certificado: su dirección para un certificado IP, el host que nombran sus metadatos para un certificado con nombre propio, y su nombre en otro caso (`CERTMATE_DOMAIN` sigue siendo el nombre; desde el contrato de API 2.60) |
 | `CERTMATE_CERT_PATH` | `/app/certificates/api.example.com/cert.pem` |
 | `CERTMATE_KEY_PATH` | `/app/certificates/api.example.com/privkey.pem` — **no se define** para un [certificado a partir de CSR](../csr-only-certificates.md), cuya clave permanece en el dispositivo |
 | `CERTMATE_FULLCHAIN_PATH` | `/app/certificates/api.example.com/fullchain.pem` |
@@ -132,7 +133,7 @@ El hook se ejecuta como el usuario del proceso CertMate (en la imagen Docker: `c
 
 Cierra [#632](https://github.com/fabriziosalmi/certmate/issues/632).
 
-Un certificado se renueva cuando le toca, y ese es un momento que nadie ha elegido: el barrido de renovación se ejecuta a las 02:00 con una hora de jitter, y solo para los certificados que esa noche están dentro del umbral. El hook se ejecutaba entonces inmediatamente. Para un hook que reinicia una base de datos o recarga un load balancer, eso es una interrupción del servicio a una hora impredecible.
+Un certificado se renueva cuando le toca, y ese es un momento que nadie ha elegido: el barrido de renovación se ejecuta a las 02:00 UTC con una hora de jitter, y solo para los certificados que esa noche están dentro del umbral. El hook se ejecutaba entonces inmediatamente. Para un hook que reinicia una base de datos o recarga un load balancer, eso es una interrupción del servicio a una hora impredecible.
 
 Una `window` separa las dos cosas. El certificado se sigue renovando cuando le toca — eso lo determina la caducidad y no es negociable —, pero el **despliegue** se retiene hasta la próxima vez que la ventana esté abierta.
 
@@ -224,7 +225,7 @@ Dispara todos los hooks globales y específicos del dominio que estén habilitad
 }
 ```
 
-Esto es lo que invoca el botón **Run deploy hooks now** (icono de play, sección Deployment del panel de detalles del certificado).
+Esto es lo que invoca el botón **Run deploy hooks** (icono de play, sección Deployment del panel de detalles del certificado, solo administradores). Mientras los deploy hooks están desactivados el botón no se ofrece, y su tooltip indica dónde activarlos. Cuando un hook o un destino tipado falla, el mensaje nombra el primero que falló y da la primera línea de lo que dijo: el stderr de un hook, o el motivo de un destino; **Settings → Deploy → Recent Executions** conserva la salida completa. Una ejecución que no ejecutó nada (hooks desactivados, o ningún hook ni destino para el certificado) no se registra en Activity.
 
 ---
 
@@ -482,6 +483,14 @@ Un **webhook de notificación** (Ajustes → Notificaciones) *anuncia* una renov
 }
 ```
 
+Esto es el destino tal como lo guarda `settings.json`, no la petición. El cuerpo
+de la petición es `payload_template` con sus marcadores rellenados. Para este destino,
+tal como **Preview what would be sent** lo muestra con el certificado y la clave de ejemplo:
+
+```json
+{"name": "shop.example.com", "cert": "-----BEGIN CERTIFICATE-----\nEXAMPLE-CERTIFICATE\n-----END CERTIFICATE-----\n", "key": "-----BEGIN PRIVATE KEY-----\nEXAMPLE-NOT-A-REAL-KEY\n-----END PRIVATE KEY-----\n"}
+```
+
 **En la UI.** Ajustes → Deploy → **Deploy Targets** lista todos los destinos y edita los de tipo webhook: nombre, dominios (obligatorio), eventos, URL, método, autenticación, secreto de firma, cómo se verifica el servidor, un interruptor de red privada, timeout e intentos, y el payload con las variables como botones. Las variables de clave están en rojo, y añadir una es lo que activa la confirmación descrita más abajo. **Preview what would be sent** llama al endpoint de vista previa descrito más abajo y muestra la dirección de destino con su puerto, cómo se verifica el servidor, los archivos que lee una entrega, las cabeceras (con las credenciales enmascaradas) y el cuerpo renderizado con un certificado y una clave de ejemplo. Una vista previa desaparece en cuanto cambia el formulario, así que lo que hay en pantalla es siempre lo que se guardaría.
 
 Si el payload nombra una variable de clave privada, el formulario muestra un recuadro rojo con el host de destino y mantiene **Save target** desactivado hasta que hayas escrito ese host. A un destino ya confirmado para su host no se le vuelve a preguntar cuando lo renombras o cambias sus dominios; un host distinto vuelve a preguntar e indica para qué host se había confirmado. Guardar escribe solo `targets`, a partir de la lista que tiene el servidor en ese momento con solo este destino cambiado, de modo que no puede sobrescribir una edición hecha mediante la API entre medias, y deja los demás tipos de destino (secrets de Kubernetes) exactamente como están. Allí aparecen en la lista, y se editan mediante la API. La página nunca envía un consentimiento: lo escribe el servidor.
@@ -494,6 +503,7 @@ Si el payload nombra una variable de clave privada, el formulario muestra un rec
 | `{{privkey_pkcs8}}` | la clave privada como PKCS#8 (`BEGIN PRIVATE KEY`) |
 | `{{privkey_traditional}}` | la clave privada como PKCS#1 para RSA (`BEGIN RSA PRIVATE KEY`) o SEC1 para EC (`BEGIN EC PRIVATE KEY`). Un tipo de clave sin esa forma, como Ed25519, se rechaza con un mensaje, no se sustituye en silencio |
 | `{{event}}`, `{{domain}}`, `{{timestamp}}`, `{{certificate_sha256}}` | el evento, el nombre del certificado, la hora y el SHA-256 del certificado hoja |
+| `{{host}}` | dónde se sirve el certificado, como `CERTMATE_HOST` (desde el contrato de API 2.60); sus metadatos solo se leen cuando la plantilla lo nombra |
 
 No hay un `privkey` a secas: las dos grafías hacen visible la elección, y una errata en un nombre se rechaza al guardar en lugar de no enviar nada en silencio. Un nombre que no está en esta tabla se rechaza.
 
@@ -527,7 +537,7 @@ Comprobado con n8n 2.41.4 con un certificado real, un nodo Webhook y el payload 
 
 ```json
 {"domain": "{{domain}}", "event": "{{event}}",
- "certificates": {"cert": "{{cert}}", "key": "{{privkey_pkcs8}}", "rsa_key": "{{privkey_traditional}}",
+ "certificates": {"cert": "{{cert}}", "key": "{{privkey_pkcs8}}", "traditional_key": "{{privkey_traditional}}",
                   "fullchain": "{{fullchain}}", "intermediate": "{{chain}}"}}
 ```
 

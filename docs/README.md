@@ -26,8 +26,10 @@ Welcome to the CertMate documentation. This folder contains comprehensive guides
 - **[Certificate Discovery & Inventory](./discovery-inventory.md)** — probe/CT-log discovery, inventory, adopt, crypto readiness
 - **[Deploy Hooks](./deploy-hooks.md)** — post-issuance hooks: configuration, testing, output redaction, maintenance windows
 - **[CSR-only certificates](./csr-only-certificates.md)** — issuing and renewing when the private key stays on the device
+- **[ACME server](./acme-server.md)**: certificates for internal names and IPv4 addresses to certbot, lego, acme.sh and cert-manager, from a root of CertMate's own
 - **[Webhooks](./webhooks.md)** — generic webhooks: payload templates, authentication, signature verification
 - **[Compliance](./compliance.md)** — audit chain, actor attribution, NIS2/eIDAS posture
+- **[Post-quantum cryptography](./post-quantum.md)**: what CertMate does with post-quantum key exchange, certificates and inventory today, and what it does not
 - **[Backups and recovery](./backup.md)** — the two kinds of archive, off-site copies, restoring, lost admin password
 - **[Deployment Probes](./probes.en.md)** — verifying a renewed certificate is actually served
 - **[Single sign-on (OIDC)](./sso.md)** — OpenID Connect sign-in, role mapping, provisioning
@@ -163,11 +165,13 @@ Test coverage includes:
 docs/
   README.md               this file — documentation index  <- you are here
   THEME_MIGRATION.md      one-off theme migration record
+  acme-server.md          ACME server for internal names and addresses
   api.md                  complete REST API reference
   architecture.md         system architecture
   backup.md               backups and recovery
   ca-providers.md         certificate authorities
   compliance.md           audit chain, attribution, NIS2/eIDAS
+  post-quantum.md         post-quantum key exchange, certificates, inventory
   configuration.md        environment variables
   csr-only-certificates.md  issuing when the key stays on the device
   deploy-hooks.md         post-issuance deploy hooks
@@ -269,7 +273,7 @@ CertMate is licensed under the MIT License. See LICENSE file in the repository.
 
 ---
 
-**Current Version**: 2.50.1
+**Current Version**: 2.63.0
 
 <div align="center">
 

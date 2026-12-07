@@ -236,6 +236,25 @@ class Certbot:
         write_certificate(Path(config_dir) / 'live' / name, name, names[1:], self._ca)
 
 
+def readers_done(container):
+    """Wait until nothing in the app reads the certificate directories: the startup scan of the
+    certificates CertMate holds, and the listeners of every event published so far (#1606).
+
+    Both read each metadata.json, and one that does not parse is quarantined: a test that
+    truncates the file while one of them reads it loses the record it was writing."""
+    scan = getattr(container, 'inventory_held_sync', None)
+    if scan is not None:
+        scan.join()
+    container.managers['events']._work.join()
+
+
+def write_record(path, text):
+    """Write *text* to *path* with one rename, so a reader sees the old file or the new one."""
+    tmp = path.with_suffix('.tmp')
+    tmp.write_text(text, encoding='utf-8')
+    os.replace(tmp, path)
+
+
 def write_certificate(directory, name, sans=(), ca=None):
     """A certificate, its chain and its key, as certbot writes them."""
     ca_cert, ca_key = ca or make_cert('Walk Test CA', is_ca=True)
@@ -330,6 +349,10 @@ def environment():
 ALIAS = 'alias.example.test'
 KEYLESS = 'keyless.example.test'
 KEYLESS_TOO = 'keyless-too.example.test'
+# An IP-address certificate (#1130), under the name it is kept by. A documentation
+# address: the name is read back as an address whether or not one could be issued for.
+IP_ADDRESS = '192.0.2.10'
+IP_NAME = 'ip-192-0-2-10'
 
 
 def _metadata(domain, sans=(), **more):
@@ -358,6 +381,23 @@ def _record_a_renewal_window(directory):
     (directory / RENEWAL_INFO_FILE).write_text(json.dumps(record), encoding='utf-8')
 
 
+def _record_a_failed_renewal(directory):
+    """What a renewal that failed leaves beside the certificate (P37), with the hint built by the
+    same function: without it `last_renewal_attempt` is only ever `null` in the walk."""
+    from cryptography import x509
+    from cryptography.hazmat.primitives import hashes
+
+    from modules.core.certificates import LAST_RENEWAL_ATTEMPT_FILE
+    from modules.core.failure_hints import renewal_failure
+
+    cert = x509.load_pem_x509_certificate((directory / 'cert.pem').read_bytes())
+    error = 'Certificate renewal failed: DNS problem: NXDOMAIN looking up TXT for _acme-challenge.alias.example.test'
+    record = {'attempted_at': '2026-09-30T03:00:04Z', 'outcome': 'failed', 'error': error,
+              'hint': renewal_failure(error, 'dns-01')['hint'],
+              'cert_sha256': cert.fingerprint(hashes.SHA256()).hex()}
+    (directory / LAST_RENEWAL_ATTEMPT_FILE).write_text(json.dumps(record), encoding='utf-8')
+
+
 def seed(container, port):
     """Certificates on disk the way an issuance leaves them, an inventory with two certificates
     nobody issued, a key from setup mode, and settings that allow another issuance.
@@ -369,11 +409,11 @@ def seed(container, port):
     from modules.core.auth import SETUP_USERNAME
     from modules.core.cert_probe import parse_certificate
 
+    readers_done(container)
     cert_dir = Path(container.cert_dir)
     write_certificate(cert_dir / DOMAIN, DOMAIN, [SAN])
     # Issued with an ACME profile (#395), as create_certificate records it.
-    (cert_dir / DOMAIN / 'metadata.json').write_text(
-        _metadata(DOMAIN, [SAN], acme_profile='tlsserver'), encoding='utf-8')
+    write_record(cert_dir / DOMAIN / 'metadata.json', _metadata(DOMAIN, [SAN], acme_profile='tlsserver'))
     _record_a_renewal_window(cert_dir / DOMAIN)
     # A certificate restored from a share-safe backup: everything but its private key.
     # Two of them, so that a reissue limited to one leaves one to do (`remaining`, `next_step`).
@@ -383,13 +423,26 @@ def seed(container, port):
         archive = cert_dir / name / 'archive' / name            # the lineage keeps its certificates, not its keys
         archive.mkdir(parents=True)
         (archive / 'cert1.pem').write_bytes((cert_dir / name / 'cert.pem').read_bytes())
-        (cert_dir / name / 'metadata.json').write_text(_metadata(name), encoding='utf-8')
+        write_record(cert_dir / name / 'metadata.json', _metadata(name))
+    # What Let's Encrypt issues for an address: its only SAN is that IP, over HTTP-01, shortlived.
+    ip_dir = cert_dir / IP_NAME
+    ip_dir.mkdir()
+    ca_cert, ca_key = make_cert('Walk Test CA', is_ca=True)
+    leaf, leaf_key = make_cert(IP_ADDRESS, san_ip=[IP_ADDRESS], issuer=ca_cert, issuer_key=ca_key)
+    for filename, content in {'cert.pem': pem(leaf), 'chain.pem': pem(ca_cert),
+                              'fullchain.pem': pem(leaf) + pem(ca_cert),
+                              'privkey.pem': key_pem(leaf_key)}.items():
+        (ip_dir / filename).write_bytes(content)
+    write_record(ip_dir / 'metadata.json',
+                 _metadata(IP_NAME, dns_provider=None, account_id=None, challenge_type='http-01',
+                           acme_profile='shortlived'))
     write_certificate(cert_dir / ALIAS, ALIAS)
-    (cert_dir / ALIAS / 'metadata.json').write_text(
+    write_record(
+        cert_dir / ALIAS / 'metadata.json',
         # A profile its CA has since withdrawn: what a renewal records (#395).
         _metadata(ALIAS, domain_alias='alias-zone.example.test', alias_dns_provider='cloudflare',
-                  acme_profile='shortlived', acme_profile_withdrawn_at='2026-09-30T03:00:04'),
-        encoding='utf-8')
+                  acme_profile='shortlived', acme_profile_withdrawn_at='2026-09-30T03:00:04'))
+    _record_a_failed_renewal(cert_dir / ALIAS)
 
     settings = container.managers['settings']
     current = settings.load_settings()
@@ -397,7 +450,8 @@ def seed(container, port):
     current['domains'] = [{'domain': DOMAIN, 'dns_provider': 'cloudflare'},
                           {'domain': ALIAS, 'dns_provider': 'cloudflare'},
                           {'domain': KEYLESS, 'dns_provider': 'cloudflare'},
-                          {'domain': KEYLESS_TOO, 'dns_provider': 'cloudflare'}]
+                          {'domain': KEYLESS_TOO, 'dns_provider': 'cloudflare'},
+                          {'domain': IP_NAME, 'dns_provider': None}]
     settings.save_settings(current)
 
     # Credentials for the DNS provider the seeded certificates name, so that adopting a

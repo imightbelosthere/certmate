@@ -11,7 +11,7 @@ from flask import current_app, request
 from flask_restx import Resource
 
 from ..core.audit_context import audit_context_from_request
-from ..core.utils import utc_now_iso
+from ..core.utils import certificate_host, utc_now_iso
 from .path_validation import validate_domain_path as _validate_domain_path
 from .resource_context import ApiContext, check_certificate_scope
 from .tls_probe import (
@@ -91,7 +91,11 @@ def create_deployment_resources(api, models, ctx: ApiContext) -> dict:
             if isinstance(deploy_host, str):
                 deploy_host = deploy_host.strip() or None
 
-            is_wildcard = domain.startswith('*.')
+            # Where the certificate is served: its host, which is its name
+            # unless its metadata says otherwise or it is an IP certificate
+            # (#854). An explicit deployment_host still wins below.
+            served_at = certificate_host(domain, metadata)
+            is_wildcard = served_at.startswith('*.')
 
             result = {
                 'domain': domain,
@@ -120,10 +124,10 @@ def create_deployment_resources(api, models, ctx: ApiContext) -> dict:
                 # instead of a red mismatch — and tell the operator how to fix
                 # it. certificate_match stays False but the UI keys off
                 # probe_status to render a neutral "not verifiable" chip.
-                apex = domain[2:]
+                apex = served_at[2:]
                 result['probe_status'] = 'unverifiable'
                 result['mismatch_reason'] = (
-                    f"Wildcard certificate {domain} cannot be verified "
+                    f"Wildcard certificate {served_at} cannot be verified "
                     f"automatically: a wildcard does not cover its apex "
                     f"({apex}), so probing {apex} would compare against the "
                     f"wrong host. Set the probe host to a name this wildcard "
@@ -139,9 +143,10 @@ def create_deployment_resources(api, models, ctx: ApiContext) -> dict:
                 return result, 200
 
             # Probe target: an explicit deployment_host wins for any cert;
-            # otherwise a non-wildcard probes itself. (A wildcard without a
-            # deployment_host is handled above and never reaches here.)
-            effective_host = deploy_host or domain
+            # otherwise a non-wildcard probes where it is served. (A wildcard
+            # without a deployment_host is handled above and never reaches
+            # here.)
+            effective_host = deploy_host or served_at
             result['probe_host'] = effective_host
 
             try:
@@ -149,7 +154,7 @@ def create_deployment_resources(api, models, ctx: ApiContext) -> dict:
                     domain,
                     port=int(deploy_port) if deploy_port else 0,
                     protocol=deploy_protocol,
-                    probe_host=deploy_host or None,
+                    probe_host=deploy_host or (served_at if served_at != domain else None),
                 )
                 result['reachable'] = True
                 result['deployed'] = True
@@ -289,7 +294,10 @@ def create_deployment_resources(api, models, ctx: ApiContext) -> dict:
                     )
                 return {'error': 'Manual deploy hook run failed'}, 500
 
-            if ctx.audit:
+            # A run that ran nothing (deploy hooks off, or no hook or target
+            # for this certificate) is not a deploy: it used to be written to
+            # Activity as a failed one. The answer below says why nothing ran.
+            if ctx.audit and summary.get('total'):
                 actx = audit_context_from_request()
                 ctx.audit.log_operation(
                     operation='deploy', resource_type='certificate',

@@ -1,18 +1,42 @@
 {% extends "base.html" %}
 {% from "partials/_modal.html" import modal %}
+{% from "partials/_page_header.html" import page_header %}
 {% block title %}CertMate - SSL Certificate Manager{% endblock %}
 {# The dashboard's own topbar controls — view toggle, counters, and the store
    both they and the panels below read. The page declares them, rather than the
    topbar guessing from the path: `/` also serves setup.html (#359). #}
 {% block topbar_controls %}{% include 'partials/_dashboard_topbar.html' %}{% endblock %}
+{% block head %}
+{# Which view the URL asks for, known before the first paint. The server list is
+   the default and is not cloaked, so on /#client or /#acme it was on screen until
+   Alpine started and switched views: about 130 ms of the wrong list on a link
+   with 400 ms of latency. The attribute hides it from the start, and is dropped
+   once Alpine owns the view, so the toggle works as before. #}
+<style>
+    html[data-cert-view="client"] #serverCertificatesView,
+    html[data-cert-view="acme"] #serverCertificatesView { display: none; }
+    /* The Client and ACME counter strips in the topbar. They were x-cloak, so
+       none was on screen until Alpine started: on a phone, where a strip has a
+       line of its own, the bar then grew by that line and the page under it
+       dropped 53 px. Now the strip for the view in the URL is there from the
+       first paint, and the other is not. The Server view has none (#1580). */
+    html[data-cert-view="server"] #clientStatsCards, html[data-cert-view="server"] #acmeStatsCards,
+    html[data-cert-view="client"] #acmeStatsCards,
+    html[data-cert-view="acme"] #clientStatsCards { display: none; }
+</style>
+<script nonce="{{ csp_nonce }}">
+(function () {
+    var view = location.hash === '#client' ? 'client' : (location.hash === '#acme' ? 'acme' : 'server');
+    document.documentElement.setAttribute('data-cert-view', view);
+    document.addEventListener('alpine:initialized', function () {
+        document.documentElement.removeAttribute('data-cert-view');
+    });
+})();
+</script>
+{% endblock %}
 {% block content %}
-    <!-- Main Content
-
-         The header band that stood here — view toggle, certificate counters —
-         is in the topbar now (partials/_dashboard_topbar.html), which is why
-         this wrapper carries a bare `x-data`: it is an Alpine root that reads
-         the `certs` store the topbar writes, and holds no state of its own
-         (#359). -->
+    <!-- The dashboard panels read the view selected in the topbar via the
+         Alpine certs store (#359). -->
     <div class="max-w-7xl mx-auto py-6 px-4 sm:px-6 lg:px-8" x-data>
 
         <!-- Create Certificate drawer (overlay from the right). The form below
@@ -48,7 +72,7 @@
              every control in it and a screen reader is offered a dialog that
              is not open. openCertDrawer / closeCertDrawer keep the attribute
              in step with the state class. -->
-        <div id="createCertFormContainer" role="dialog" aria-modal="true" aria-label="New certificate" inert
+        <div id="createCertFormContainer" role="dialog" aria-modal="true" aria-label="New certificate" inert data-focus-trap
              class="fixed top-0 right-0 z-50 h-full w-full max-w-[480px] bg-surface shadow-2xl flex flex-col translate-x-full transition-transform duration-300 ease-out motion-reduce:transition-none">
         <div class="bg-surface flex flex-col h-full overflow-hidden">
             <div class="px-6 py-5 border-b border-border bg-gradient-to-r from-blue-50 to-indigo-50 dark:from-gray-800 dark:to-gray-700">
@@ -57,15 +81,15 @@
                         <!-- Title is parameterized by mode: setReissueFormMode
                              (dashboard.js) swaps it to "Edit Certificate" when
                              the drawer is opened for an existing cert (#382). -->
-                        <h3 id="drawerTitle" class="text-xl font-bold text-foreground flex items-center">
-                            <i class="fas fa-plus-circle mr-2 text-primary"></i>
+                        <h2 id="drawerTitle" class="text-xl font-bold text-foreground flex items-center">
+                            <i aria-hidden="true" class="fas fa-plus-circle mr-2 text-primary"></i>
                             Create New Certificate
-                        </h3>
-                        <p id="drawerSubtitle" class="text-sm text-muted mt-1">Generate SSL certificates with multiple CA providers and advanced DNS challenge support</p>
+                        </h2>
+                        <p id="drawerSubtitle" class="text-sm text-muted mt-1">TLS certificate from your CA, validated over DNS or HTTP</p>
                     </div>
                     <div class="flex items-center space-x-2">
-                        <button type="button" data-click="closeCertDrawer" class="ml-3 inline-flex items-center justify-center text-gray-400 hover:text-gray-600 dark:hover:text-gray-200 p-2 rounded hover:bg-hover" title="Close form" aria-label="Close create certificate form">
-                            <i class="fas fa-times text-lg"></i>
+                        <button type="button" data-click="closeCertDrawer" class="ml-3 inline-flex items-center justify-center text-muted hover:text-gray-600 dark:hover:text-gray-200 p-2 rounded hover:bg-hover" title="Close form" aria-label="Close create certificate form">
+                            <i aria-hidden="true" class="fas fa-times text-lg"></i>
                         </button>
                     </div>
                 </div>
@@ -136,27 +160,38 @@
                         </div>
                     </div>
                     <!-- Main Certificate Configuration -->
-                    <div class="grid grid-cols-1 gap-6 lg:grid-cols-2">
+                    <div class="grid grid-cols-1 gap-6">
                         <div class="flex flex-col gap-4">
                             <div data-issuance-only>
                                 <label for="domain" class="block text-sm font-semibold text-label mb-2">
-                                    <i class="fas fa-globe mr-2 text-blue-500"></i>
-                                    Primary Domain Name
+                                    <i aria-hidden="true" class="fas fa-globe mr-2 text-muted"></i>
+                                    Domain or IP Address
                                 </label>
                                 <input type="text" id="domain" name="domain"
-                                       autocomplete="off"
+                                       autocomplete="off" aria-describedby="domain_help ip_address_note"
                                        class="block w-full border border-border bg-input text-foreground rounded-lg shadow-sm py-3 px-4 focus:outline-none focus:ring-2 focus:ring-primary focus:border-primary transition-colors duration-200 placeholder-gray-400"
-                                       placeholder="example.com or *.example.com" required>
-                                <p class="mt-1 text-xs text-muted">
-                                    <i class="fas fa-info-circle mr-1"></i>
-                                    Supports wildcard domains (*.example.com) and single domains
+                                       placeholder="example.com, *.example.com or a public IPv4 address" required>
+                                <!-- An error about the names (a refused domain, a wildcard under
+                                     HTTP-01): written here, in the drawer, and added to the
+                                     field's aria-describedby while shown. -->
+                                <p id="domain_error" class="mt-1 text-xs text-danger-fg hidden" role="alert"></p>
+                                <p id="domain_help" class="mt-1 text-xs text-muted">
+                                    <i aria-hidden="true" class="fas fa-info-circle mr-1"></i>
+                                    Supports wildcard domains (*.example.com), single domains and public IPv4 addresses
+                                </p>
+                                <!-- An IPv4 address (#1130): Let's Encrypt issues for one only
+                                     over HTTP-01 in its shortlived profile, with no other name.
+                                     Shown, with those two fields locked, while the field holds one. -->
+                                <p id="ip_address_note" class="mt-2 p-2 text-xs rounded-md bg-info-surface border border-info-line text-info-fg hidden" role="status" aria-live="polite">
+                                    <i aria-hidden="true" class="fas fa-network-wired mr-1"></i>
+                                    An IP address: Let's Encrypt validates it over HTTP-01, so port 80 of this address must reach CertMate, and issues it in the shortlived profile (160 hours). It takes no other names, and CertMate renews it automatically.
                                 </p>
                             </div>
                             
                             <!-- SAN Domains (optional) -->
-                            <div data-issuance-only>
+                            <div data-issuance-only data-ip-hidden>
                                 <label for="san_entry" class="block text-sm font-semibold text-label mb-2">
-                                    <i class="fas fa-plus-circle mr-2 text-indigo-500"></i>
+                                    <i aria-hidden="true" class="fas fa-plus-circle mr-2 text-muted"></i>
                                     Additional Domains (SAN)
                                     <span class="font-normal text-xs text-muted ml-1">Optional</span>
                                 </label>
@@ -165,7 +200,7 @@
                                      every existing reader and writer of `.value` is unaffected;
                                      the chips are a view over it. -->
                                 <div id="san_editor"
-                                     class="flex flex-wrap items-center gap-2 w-full border border-border bg-input rounded-lg shadow-sm py-2 px-3 max-h-40 overflow-y-auto focus-within:ring-2 focus-within:ring-primary focus-within:border-primary transition-colors duration-200">
+                                     class="field-box flex flex-wrap items-center gap-2 w-full border border-border bg-input rounded-lg shadow-sm py-2 px-3 max-h-40 overflow-y-auto focus-within:border-primary transition-colors duration-200">
                                     <span id="san_chips" class="contents"></span>
                                     <input type="text" id="san_entry"
                                            autocomplete="off" spellcheck="false"
@@ -175,7 +210,7 @@
                                 </div>
                                 <input type="hidden" id="san_domains" name="san_domains">
                                 <p id="san_help" class="mt-1 text-xs text-muted">
-                                    <i class="fas fa-info-circle mr-1"></i>
+                                    <i aria-hidden="true" class="fas fa-info-circle mr-1"></i>
                                     Press <kbd class="px-1 border border-border rounded">Enter</kbd> or type a comma to add each name. Paste a whole list — commas, spaces and line breaks all work.
                                 </p>
                             </div>
@@ -188,16 +223,16 @@
                                  shape — rather than letting the request be
                                  refused by the server for asking two things at
                                  once. -->
-                            <div data-issuance-only class="border border-border rounded-lg overflow-hidden">
+                            <div data-issuance-only data-ip-hidden class="border border-border rounded-lg overflow-hidden">
                                 <button type="button" id="csr_toggle"
                                         aria-expanded="false" aria-controls="csr_panel"
                                         class="w-full flex items-center justify-between px-4 py-3 bg-gray-50 dark:bg-gray-700/30 hover:bg-gray-100 dark:hover:bg-gray-700/50 transition text-left">
                                     <span class="font-medium text-foreground text-sm">
-                                        <i class="fas fa-file-signature mr-2 text-purple-500"></i>
+                                        <i aria-hidden="true" class="fas fa-file-signature mr-2 text-muted"></i>
                                         The private key stays on the device
                                         <span class="font-normal text-xs text-muted ml-1">Optional</span>
                                     </span>
-                                    <i id="csr_chevron" class="fas fa-chevron-down text-gray-400"></i>
+                                    <i aria-hidden="true" id="csr_chevron" class="fas fa-chevron-down text-gray-400"></i>
                                 </button>
                                 <div id="csr_panel" class="hidden p-4">
                                     <p class="text-xs text-muted mb-2">
@@ -220,7 +255,7 @@
 
                             <div data-renewal-source>
                                 <label for="ca_provider_select" class="block text-sm font-semibold text-label mb-2">
-                                    <i class="fas fa-certificate mr-2 text-green-500"></i>
+                                    <i aria-hidden="true" class="fas fa-shield-alt mr-2 text-muted"></i>
                                     Certificate Authority
                                 </label>
                                 <select id="ca_provider_select" name="ca_provider" 
@@ -237,6 +272,9 @@
                                         <option value="">Loading CA accounts...</option>
                                     </select>
                                 </div>
+                                <p id="ca-account-unloaded" class="hidden mt-2 text-xs text-muted" role="status">
+                                    The CA accounts could not be loaded, so this reissue keeps the certificate's current account.
+                                </p>
                                 <!-- CAA advice (never a gate): filled by checkCaaFromForm when a
                                      CAA record would make the chosen CA refuse these names. -->
                                 <div id="caa_warning" class="mt-2 hidden" role="status" aria-live="polite"></div>
@@ -246,7 +284,7 @@
                         <div class="space-y-4">
                             <div data-renewal-source>
                                 <label for="challenge_type_select" class="block text-sm font-semibold text-label mb-2">
-                                    <i class="fas fa-shield-alt mr-2 text-teal-500"></i>
+                                    <i aria-hidden="true" class="fas fa-flag-checkered mr-2 text-muted"></i>
                                     Challenge Type
                                 </label>
                                 <select id="challenge_type_select" name="challenge_type"
@@ -258,7 +296,7 @@
                                     <option value="prevalidated" hidden disabled>Sectigo (already authorized in SCM)</option>
                                 </select>
                                 <p class="mt-1 text-xs text-muted">
-                                    <i class="fas fa-info-circle mr-1"></i>
+                                    <i aria-hidden="true" class="fas fa-info-circle mr-1"></i>
                                     HTTP-01 does not require DNS credentials but cannot issue wildcard certificates. Sectigo prevalidated requires all names to already be authorized in SCM, including wildcards.
                                 </p>
                             </div>
@@ -266,7 +304,7 @@
                             <div id="dns-provider-container" data-renewal-source>
                             <div>
                                 <label for="dns_provider_select" class="block text-sm font-semibold text-label mb-2">
-                                    <i class="fas fa-server mr-2 text-purple-500"></i>
+                                    <i aria-hidden="true" class="fas fa-server mr-2 text-muted"></i>
                                     DNS Provider
                                 </label>
                                 <select id="dns_provider_select" name="dns_provider"
@@ -304,14 +342,14 @@
                                     <option value="custom-script">Custom Script (your own DNS hooks)</option>
                                 </select>
                                 <p class="mt-1 text-xs text-muted">
-                                    <i class="fas fa-info-circle mr-1"></i>
+                                    <i aria-hidden="true" class="fas fa-info-circle mr-1"></i>
                                     DNS provider for domain validation challenge
                                 </p>
                             </div>
                             
                             <div id="account-selection-container" style="display: none;">
                                 <label for="account_select" class="block text-sm font-semibold text-label mb-2">
-                                    <i class="fas fa-user mr-2 text-orange-500"></i>
+                                    <i aria-hidden="true" class="fas fa-user mr-2 text-muted"></i>
                                     Account
                                 </label>
                                 <select id="account_select" name="account_id"
@@ -319,7 +357,7 @@
                                     <option value="">Use default account</option>
                                 </select>
                                 <p class="mt-1 text-xs text-muted">
-                                    <i class="fas fa-info-circle mr-1"></i>
+                                    <i aria-hidden="true" class="fas fa-info-circle mr-1"></i>
                                     For multi-account DNS provider setups
                                 </p>
                             </div>
@@ -333,19 +371,19 @@
                     <div class="border-t border-border pt-6" data-external-hidden>
                         <button type="button" data-click="toggleAdvancedOptions" id="advancedOptionsToggle"
                                 aria-expanded="false" aria-controls="advanced-options"
-                                class="flex items-center text-sm font-medium text-label hover:text-primary transition-colors duration-200">
-                            <i class="fas fa-cog mr-2"></i>
+                                class="flex items-center min-h-11 md:min-h-6 text-sm font-medium text-label hover:text-primary transition-colors duration-200">
+                            <i aria-hidden="true" class="fas fa-cog mr-2"></i>
                             Advanced Options
-                            <i id="advanced-chevron" class="fas fa-chevron-down ml-2 transform transition-transform duration-200"></i>
+                            <i aria-hidden="true" id="advanced-chevron" class="fas fa-chevron-down ml-2 transform transition-transform duration-200"></i>
                         </button>
                         
                         <div id="advanced-options" class="hidden mt-4 p-4 bg-gray-50 dark:bg-gray-700/50 rounded-lg">
                             <div class="grid grid-cols-1 md:grid-cols-2 gap-4">
-                                <div data-issuance-only>
+                                <div data-issuance-only data-ip-hidden>
                                     <label class="flex items-center text-sm text-label">
                                         <input type="checkbox" id="wildcard-cert" class="rounded border-border text-primary focus:ring-primary dark:bg-gray-700">
                                         <span class="ml-2">
-                                            <i class="fas fa-asterisk mr-1 text-yellow-500"></i>
+                                            <i aria-hidden="true" class="fas fa-asterisk mr-1 text-muted"></i>
                                             Generate wildcard certificate
                                         </span>
                                     </label>
@@ -353,13 +391,29 @@
                                         Covers *.domain.com and domain.com
                                     </p>
                                 </div>
-                                
+
+                                <!-- A name apart from the domain (#1149): an address and
+                                     an import take none. -->
+                                <div data-issuance-only data-ip-hidden>
+                                    <label for="cert_name" class="block text-sm font-medium text-label mb-1">
+                                        <i aria-hidden="true" class="fas fa-signature mr-1 text-muted"></i>
+                                        Name <span class="text-xs font-normal text-muted">(optional)</span>
+                                    </label>
+                                    <input type="text" id="cert_name" name="name"
+                                           autocomplete="off" spellcheck="false"
+                                           class="w-full px-3 py-2 border border-border rounded-md shadow-sm focus:outline-none focus:ring-primary focus:border-primary bg-input text-foreground text-sm"
+                                           placeholder="e.g. internal.example.com">
+                                    <p class="mt-1 text-xs text-muted">
+                                        For a second certificate for this domain, from another CA: it is issued for the
+                                        domain and named by this, which every later action takes. Leave empty to name it by its domain.
+                                    </p>
+                                </div>
                             </div>
 
                             <!-- DNS-01 Alias Mode -->
-                            <div class="mt-4" data-renewal-source>
+                            <div class="mt-4" data-renewal-source data-ip-hidden>
                                 <label for="dns_alias_domain" class="block text-sm font-medium text-label mb-1">
-                                    <i class="fas fa-random mr-1 text-blue-500"></i>
+                                    <i aria-hidden="true" class="fas fa-random mr-1 text-muted"></i>
                                     DNS-01 Alias Domain <span class="text-xs font-normal text-muted">(optional)</span>
                                 </label>
                                 <input type="text" id="dns_alias_domain" name="dns_alias_domain"
@@ -373,7 +427,7 @@
                                 <div class="mt-2 flex items-center gap-2">
                                     <button type="button" id="check_dns_alias_button"
                                             class="inline-flex items-center px-3 py-1.5 border border-info-line text-xs font-medium rounded-md text-info-fg bg-info-surface hover:bg-blue-100 dark:hover:bg-blue-900/50">
-                                        <i class="fas fa-search mr-1"></i>
+                                        <i aria-hidden="true" class="fas fa-search mr-1"></i>
                                         Check DNS-01 Alias
                                     </button>
                                 </div>
@@ -384,7 +438,7 @@
                             <div data-issuance-only class="mt-4 grid grid-cols-1 md:grid-cols-2 gap-4">
                                 <div>
                                     <label for="cert_key_type" class="block text-sm font-medium text-label mb-1">
-                                        <i class="fas fa-key mr-1 text-purple-500"></i>
+                                        <i aria-hidden="true" class="fas fa-key mr-1 text-muted"></i>
                                         Key Type <span class="text-xs font-normal text-muted">(optional)</span>
                                     </label>
                                     <select id="cert_key_type"
@@ -424,7 +478,7 @@
                             <!-- ACME profile (#395) -->
                             <div class="mt-4" data-renewal-source>
                                 <label for="cert_acme_profile" class="block text-sm font-medium text-label mb-1">
-                                    <i class="fas fa-hourglass-half mr-1 text-purple-500"></i>
+                                    <i aria-hidden="true" class="fas fa-hourglass-half mr-1 text-muted"></i>
                                     ACME Profile <span class="text-xs font-normal text-muted">(optional)</span>
                                 </label>
                                 <select id="cert_acme_profile"
@@ -445,12 +499,12 @@
                     <!-- Action Button -->
                     <div class="flex flex-col sm:flex-row items-center justify-between space-y-3 sm:space-y-0">
                         <div data-issuance-only class="text-sm text-muted">
-                            <i class="fas fa-shield-alt mr-1 text-green-500"></i>
+                            <i aria-hidden="true" class="fas fa-shield-alt mr-1 text-muted"></i>
                             SSL certificates with automatic renewal
                         </div>
                         <button type="submit"
-                                class="btn-cta w-full sm:w-auto sm:ml-auto px-8 py-3 text-base shadow-lg hover:scale-105">
-                            <i class="fas fa-magic mr-2"></i>
+                                class="btn btn-primary w-full sm:w-auto sm:ml-auto">
+                            <i aria-hidden="true" class="fas fa-magic mr-2"></i>
                             Create Certificate
                         </button>
                     </div>
@@ -492,8 +546,11 @@
             if (bs) bs.setAttribute('aria-pressed', isServer ? 'true' : 'false');
             if (bc) bc.setAttribute('aria-pressed', isServer ? 'false' : 'true');
             var sub = document.getElementById('drawerSubtitle');
+            // The two lines wrap alike at every width, so the Server/Client
+            // switch under them stays put when it is clicked. A longer Server
+            // line wrapped once more and moved the switch 20 px under the pointer.
             if (sub) sub.textContent = isServer
-                ? 'Generate SSL certificates with multiple CA providers and advanced DNS challenge support'
+                ? 'TLS certificate from your CA, validated over DNS or HTTP'
                 : 'Client identity for mTLS, VPN or user authentication';
             // Bind the client form lazily (initClientCerts is idempotent) so it
             // works even if the drawer is opened to Client without first
@@ -501,22 +558,11 @@
             if (!isServer && typeof initClientCerts === 'function') initClientCerts();
         }
         // Focus trap for the modal drawer (a11y, redesign phase 6). aria-modal
-        // promises focus stays inside; this keeps Tab/Shift+Tab cycling within
-        // the drawer's visible controls (the hidden server/client form is
-        // excluded via offsetParent), and focus is restored to the opener on
-        // close.
+        // promises focus stays inside: the drawer is [data-focus-trap], and
+        // certmate.js keeps Tab/Shift+Tab cycling within its visible controls
+        // (and any toast) while it is not inert. Focus is restored to the
+        // opener on close.
         var drawerLastFocused = null;
-        function drawerTrapTab(e) {
-            if (e.key !== 'Tab') return;
-            var d = document.getElementById('createCertFormContainer');
-            if (!d || d.classList.contains('translate-x-full')) return;
-            var nodes = d.querySelectorAll('a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])');
-            var f = Array.prototype.filter.call(nodes, function (el) { return el.offsetParent !== null; });
-            if (!f.length) return;
-            var first = f[0], last = f[f.length - 1];
-            if (e.shiftKey && document.activeElement === first) { e.preventDefault(); last.focus(); }
-            else if (!e.shiftKey && document.activeElement === last) { e.preventDefault(); first.focus(); }
-        }
         function openCertDrawer(type) {
             var d = document.getElementById('createCertFormContainer');
             var s = document.getElementById('certDrawerScrim');
@@ -527,7 +573,6 @@
             d.removeAttribute('inert');
             if (s) { s.classList.remove('opacity-0', 'pointer-events-none'); s.classList.add('opacity-100'); }
             try { CertMate.lockScroll(); } catch (e) {}
-            document.addEventListener('keydown', drawerTrapTab);
             var focusTarget = (type === 'client') ? document.getElementById('commonName') : document.getElementById('domain');
             if (focusTarget) setTimeout(function () { focusTarget.focus(); }, 320);
         }
@@ -550,7 +595,6 @@
             if (d) { d.classList.add('translate-x-full'); d.setAttribute('inert', ''); }
             if (s) { s.classList.add('opacity-0', 'pointer-events-none'); s.classList.remove('opacity-100'); }
             try { CertMate.unlockScroll(); } catch (e) {}
-            document.removeEventListener('keydown', drawerTrapTab);
             // Return focus to whatever opened the drawer (the +New button, a
             // palette action, the empty-state CTA), unless it has since vanished.
             if (drawerLastFocused && typeof drawerLastFocused.focus === 'function') {
@@ -584,12 +628,9 @@
         CertMate.globalActions(['closeCertDrawer', 'openCertDrawer', 'openCreateCertForm', 'setDrawerType']);
         </script>
 
-        <!-- SERVER CERTIFICATES (stats + table). The creation drawer sits
+        <!-- SERVER CERTIFICATES. The creation drawer sits
              above, outside this x-show, so it is available from either view. -->
-        <div x-show="$store.certs.view === 'server'">
-        <!-- The stat counters are in the topbar, beside the view toggle
-             (partials/_dashboard_topbar.html). updateStats() renders them into
-             #statsCards there. -->
+        <div id="serverCertificatesView" x-show="$store.certs.view === 'server'">
 
         <!-- Certificates with no private key anywhere (#966): what restoring a
              share-safe backup leaves. Filled by renderKeylessBanner(). -->
@@ -597,47 +638,69 @@
 
         <!-- Certificates List -->
         <div class="bg-surface shadow-card rounded-xl overflow-hidden">
-            <div class="px-6 py-4 border-b border-gray-100 dark:border-white/5">
-                <div class="flex flex-col lg:flex-row lg:items-center lg:justify-between space-y-3 lg:space-y-0">
-                    <h3 class="text-lg font-semibold text-foreground">Your Certificates</h3>
+            <!-- The frame of every page (#1511, P67): the breadcrumb and the
+                 list's tools in the card's header. This page is home, so the
+                 breadcrumb is the view's title alone, with no Home crumb. -->
+            {% call(slot) page_header('Your Certificates', current_tag='h2', home=false, row='flex flex-col lg:flex-row lg:items-center lg:justify-between space-y-3 lg:space-y-0 lg:space-x-3') %}{% if slot == 'actions' %}
                     <div class="flex flex-col sm:flex-row items-stretch sm:items-center space-y-2 sm:space-y-0 sm:space-x-2 lg:space-x-3">
-                        <!-- Per-page certificate search retired in the redesign:
-                             the global ⌘K / "/" command palette is the single search
-                             surface. Status filtering is a row of chips (phase 5)
-                             driving setStatusFilter(); counts come from updateStats. -->
+                        <!-- Search of the list (#1385): narrows the table in place, next to
+                             the status chips and the tags, over the same things the global
+                             command palette (Ctrl or Cmd + K, or "/") finds a certificate by.
+                             The palette stays the way to jump to one certificate. -->
+                        <div class="relative">
+                            <label for="certificateSearch" class="sr-only">Search certificates</label>
+                            <i class="fas fa-search absolute left-3 top-1/2 -translate-y-1/2 text-gray-400" aria-hidden="true"></i>
+                            <input type="search" id="certificateSearch" data-input="setCertificateSearch" data-pass="value"
+                                   autocomplete="off" spellcheck="false" placeholder="Name, SAN, tag or note"
+                                   class="w-full pl-10 pr-4 py-2 text-sm border border-border rounded-lg bg-input text-foreground focus:ring-2 focus:ring-primary focus:border-primary outline-none">
+                        </div>
+                        <!-- A pressed chip's text is the -strong tone of its colour: the -fg
+                             tone on its own tint measured 4.1:1 (green) and 4.2:1 (amber) in
+                             light mode, under AA's 4.5. The same holds for the client chips. -->
                         <div class="inline-flex flex-wrap items-center gap-1 rounded-lg border border-border bg-surface-2 p-1" role="group" aria-label="Filter certificates by status">
                             <button type="button" data-status-chip="all" aria-pressed="true" data-click="setStatusFilter" data-args='["all"]'
-                                    class="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-md transition-colors text-muted hover:text-foreground aria-pressed:bg-primary/15 aria-pressed:text-primary aria-pressed:ring-1 aria-pressed:ring-inset aria-pressed:ring-primary/30">
-                                All <span class="text-[10px] tabular-nums opacity-70" data-status-count="all"></span>
+                                    class="inline-flex items-center gap-1 px-2 py-1.5 text-xs font-medium rounded-md transition-colors text-muted hover:text-foreground aria-pressed:bg-primary/15 aria-pressed:text-primary aria-pressed:ring-1 aria-pressed:ring-inset aria-pressed:ring-primary/30">
+                                All <span class="inline-block min-w-[4ch] text-[10px] tabular-nums" data-status-count="all"></span>
                             </button>
                             <button type="button" data-status-chip="valid" aria-pressed="false" data-click="setStatusFilter" data-args='["valid"]'
-                                    class="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-md transition-colors text-muted hover:text-foreground aria-pressed:bg-green-500/15 aria-pressed:text-success-fg aria-pressed:ring-1 aria-pressed:ring-inset aria-pressed:ring-green-500/30">
-                                Valid <span class="text-[10px] tabular-nums opacity-70" data-status-count="valid"></span>
+                                    class="inline-flex items-center gap-1 px-2 py-1.5 text-xs font-medium rounded-md transition-colors text-muted hover:text-foreground aria-pressed:bg-green-500/15 aria-pressed:text-success-strong aria-pressed:ring-1 aria-pressed:ring-inset aria-pressed:ring-green-500/30">
+                                Valid <span class="inline-block min-w-[4ch] text-[10px] tabular-nums" data-status-count="valid"></span>
                             </button>
-                            <button type="button" data-status-chip="expiring" aria-pressed="false" data-click="setStatusFilter" data-args='["expiring"]'
-                                    class="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-md transition-colors text-muted hover:text-foreground aria-pressed:bg-yellow-500/15 aria-pressed:text-warning-fg aria-pressed:ring-1 aria-pressed:ring-inset aria-pressed:ring-yellow-500/30">
-                                Expiring <span class="text-[10px] tabular-nums opacity-70" data-status-count="expiring"></span>
+                            <!-- The two renewal states (UX perception audit, P25), in the
+                                 words of the row chips, the detail and the notifications. -->
+                            <button type="button" data-status-chip="overdue" aria-pressed="false" data-click="setStatusFilter" data-args='["overdue"]'
+                                    title="Renewal overdue: no more than 7 days or a sixth of its lifetime, whichever is shorter, is left, and it is not renewed yet"
+                                    class="inline-flex items-center gap-1 px-2 py-1.5 text-xs font-medium rounded-md transition-colors text-muted hover:text-foreground aria-pressed:bg-red-500/15 aria-pressed:text-danger-fg aria-pressed:ring-1 aria-pressed:ring-inset aria-pressed:ring-red-500/30">
+                                Overdue <span class="inline-block min-w-[4ch] text-[10px] tabular-nums" data-status-count="overdue"></span>
+                            </button>
+                            <button type="button" data-status-chip="due" aria-pressed="false" data-click="setStatusFilter" data-args='["due"]'
+                                    title="Renewal due: past the date the renewal run renews it at"
+                                    class="inline-flex items-center gap-1 px-2 py-1.5 text-xs font-medium rounded-md transition-colors text-muted hover:text-foreground aria-pressed:bg-yellow-500/15 aria-pressed:text-warning-strong aria-pressed:ring-1 aria-pressed:ring-inset aria-pressed:ring-yellow-500/30">
+                                Due <span class="inline-block min-w-[4ch] text-[10px] tabular-nums" data-status-count="due"></span>
                             </button>
                             <button type="button" data-status-chip="expired" aria-pressed="false" data-click="setStatusFilter" data-args='["expired"]'
-                                    class="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-md transition-colors text-muted hover:text-foreground aria-pressed:bg-red-500/15 aria-pressed:text-danger-fg aria-pressed:ring-1 aria-pressed:ring-inset aria-pressed:ring-red-500/30">
-                                Expired <span class="text-[10px] tabular-nums opacity-70" data-status-count="expired"></span>
+                                    class="inline-flex items-center gap-1 px-2 py-1.5 text-xs font-medium rounded-md transition-colors text-muted hover:text-foreground aria-pressed:bg-red-500/15 aria-pressed:text-danger-fg aria-pressed:ring-1 aria-pressed:ring-inset aria-pressed:ring-red-500/30">
+                                Expired <span class="inline-block min-w-[4ch] text-[10px] tabular-nums" data-status-count="expired"></span>
                             </button>
                         </div>
-                        <!-- List actions — quick-action icon group (replaces the
-                             labelled "Check All"). -->
-                        <div class="inline-flex items-center gap-1.5" role="group" aria-label="Certificate list actions">
-                            <button type="button" data-click="checkAllDeploymentStatuses" data-pass="event" class="cm-icon-btn"
+                        <!-- List actions: each says what it does in a word beside
+                             its icon, since a touch browser never shows a title. The
+                             words are left out from sm to xl only, where this row
+                             shares its line with the search box and the chips: there
+                             they took the search box from 132 to 95 px at 768. -->
+                        <div class="inline-flex flex-wrap sm:flex-nowrap items-center gap-1.5" role="group" aria-label="Certificate list actions">
+                            <button type="button" data-click="checkAllDeploymentStatuses" data-pass="el" class="cm-text-btn sm:w-10 sm:px-0 xl:w-auto xl:px-3"
                                     title="Re-check deployment status for every certificate (server + browser probe)."
                                     aria-label="Check all deployments">
-                                <i class="fas fa-tower-broadcast" aria-hidden="true"></i>
+                                <i class="fas fa-fw fa-tower-broadcast" aria-hidden="true"></i><span class="sm:hidden xl:inline">Check all</span>
                             </button>
-                            <button type="button" data-click="exportAllCertificates" class="cm-icon-btn"
+                            <button type="button" data-click="exportAllCertificates" class="cm-text-btn sm:w-10 sm:px-0 xl:w-auto xl:px-3"
                                     title="Export all certificates as a ZIP" aria-label="Export all certificates as ZIP">
-                                <i class="fas fa-file-zipper" aria-hidden="true"></i>
+                                <i class="fas fa-fw fa-file-zipper" aria-hidden="true"></i><span class="sm:hidden xl:inline">Export all</span>
                             </button>
-                            <button type="button" data-click="loadCertificates" class="cm-icon-btn"
+                            <button type="button" data-click="loadCertificates" class="cm-text-btn sm:w-10 sm:px-0 xl:w-auto xl:px-3"
                                     title="Refresh the certificate list" aria-label="Refresh certificate list">
-                                <i class="fas fa-arrows-rotate" aria-hidden="true"></i>
+                                <i class="fas fa-fw fa-arrows-rotate" aria-hidden="true"></i><span class="sm:hidden xl:inline">Refresh</span>
                             </button>
                             <button type="button" data-debug-control data-click="toggleDebugConsole" class="cm-icon-btn hidden"
                                     title="Open the deployment-check debug console" aria-label="Open deployment-check debug console">
@@ -645,14 +708,20 @@
                             </button>
                         </div>
                     </div>
-                </div>
-            </div>
+            {% endif %}{% endcall %}
             <!-- Tag filter (#1043): filled by renderTagFilterBar(), hidden until a
                  certificate carries a tag. -->
             <div id="tagFilterBar" class="hidden px-6 pb-3 flex-wrap items-center gap-1.5" role="group" aria-label="Filter certificates by tag"></div>
             <div class="overflow-x-auto">
                 <table class="min-w-full divide-y divide-border" id="certificatesTable">
-                    <thead class="bg-gray-50/80 dark:bg-gray-700/60 backdrop-blur-md sticky top-0 z-10">
+                    <!-- `invisible` until displayCertificates() draws the list. The
+                         skeleton rows below are one cell across all seven columns,
+                         so the browser sizes the columns one way for them and
+                         another way for the real rows: the header labels used to
+                         slide sideways (Status by 98 px at 1440 px) as the list
+                         arrived. Hidden, the header keeps its height and appears
+                         with its rows, already where it stays. -->
+                    <thead class="invisible bg-gray-50/80 dark:bg-gray-700/60 backdrop-blur-md sticky top-0 z-10">
                         <tr>
                             <!-- Domain column gets a 50% width hint so the
                                  browser allocates most of the table to it
@@ -701,7 +770,9 @@
                             <th scope="col" class="px-4 py-3 text-left text-xs font-medium text-muted uppercase tracking-wider hidden lg:table-cell">
                                 Deployment
                             </th>
-                            <th scope="col" class="px-4 py-3 text-right text-xs font-medium text-muted uppercase tracking-wider">
+                            <!-- Not drawn below md: on a phone the row actions sat past the
+                                 table's edge. A tap on the row opens the panel that has them. -->
+                            <th scope="col" class="px-4 py-3 text-right text-xs font-medium text-muted uppercase tracking-wider hidden md:table-cell">
                                 Actions
                             </th>
                         </tr>
@@ -714,7 +785,9 @@
                     </tbody>
                 </table>
             </div>
-            <nav class="flex flex-wrap items-center justify-between gap-3 px-6 py-3 border-t border-border text-sm" aria-label="Certificate pages">
+            <!-- Invisible until the list is drawn, like the header: it sits under
+                 three skeleton rows first and the real rows would push it down. -->
+            <nav id="certificatePager" class="invisible flex flex-wrap items-center justify-between gap-3 px-6 py-3 border-t border-border text-sm" aria-label="Certificate pages">
                 <div class="flex items-center gap-2">
                     <label for="certificatePageSize" class="text-muted">Per page</label>
                     <select id="certificatePageSize" data-change="changeCertificatePageSize" data-pass="el" class="border border-border rounded bg-input text-foreground px-2 py-1">
@@ -737,25 +810,31 @@
         {% include 'partials/_client_certs.html' %}
     </div>
 
+    <!-- ACME CERTIFICATES (#476) -->
+    <div x-show="$store.certs.view === 'acme'" x-cloak>
+        {% include 'partials/_acme_certs.html' %}
+    </div>
+
     </div><!-- /max-w-7xl Alpine scope -->
 
     <!-- Certificate Detail Modal — centered on every viewport; the body
          scrolls within max-h-[90vh] so the card stays fully visible on mobile
          and portrait orientations. -->
     <div id="certDetailOverlay" class="fixed inset-0 bg-gray-900/50 backdrop-blur-sm z-40 hidden" data-click="closeCertDetail"></div>
-    <div id="certDetailPanel" class="fixed inset-0 z-50 hidden items-center justify-center p-4 sm:p-6" role="dialog" aria-modal="true" aria-labelledby="detailDomain" data-click="closeCertDetail" data-self>
+    <div id="certDetailPanel" class="fixed inset-0 z-50 hidden items-center justify-center p-4 sm:p-6" role="dialog" aria-modal="true" aria-labelledby="detailDomain" data-click="closeCertDetail" data-self data-focus-trap>
         <div id="certDetailCard" class="bg-surface rounded-2xl shadow-elevated w-full max-w-2xl max-h-[90vh] flex flex-col overflow-hidden transform transition-all duration-200 opacity-0 scale-95">
             <div class="flex-shrink-0 bg-surface border-b border-gray-100 dark:border-white/5 px-6 py-4 flex items-center justify-between gap-2">
                 <div class="flex items-center gap-2 min-w-0 flex-1">
                     <!-- Domain shown in full on one line (mono, horizontally
                          scrollable for very long names) and copyable. -->
-                    <h3 class="text-base font-semibold font-mono text-foreground whitespace-nowrap overflow-x-auto min-w-0" id="detailDomain">Certificate Details</h3>
-                    <button type="button" data-click="copyDetailDomain" class="flex-shrink-0 text-gray-400 hover:text-foreground p-1.5 rounded-lg hover:bg-hover transition-colors" title="Copy domain" aria-label="Copy domain">
-                        <i class="fas fa-copy text-sm"></i>
+                    <h2 class="text-base font-semibold font-mono text-foreground whitespace-nowrap overflow-x-auto min-w-0" id="detailDomain">Certificate Details</h2>
+                    <button type="button" data-click="copyDetailDomain" class="flex-shrink-0 inline-flex items-center justify-center min-w-11 min-h-11 md:min-w-8 md:min-h-8 text-muted hover:text-foreground rounded-lg hover:bg-hover transition-colors" title="Copy domain" aria-label="Copy domain">
+                        <i class="fas fa-copy text-sm" aria-hidden="true"></i>
                     </button>
                 </div>
-                <button type="button" data-detail-close data-click="closeCertDetail" class="flex-shrink-0 text-gray-400 hover:text-gray-600 dark:hover:text-gray-200 p-1 rounded-lg hover:bg-gray-100 dark:hover:bg-white/5 transition-colors" title="Close" aria-label="Close certificate details">
-                    <i class="fas fa-times text-lg"></i>
+                <!-- 44 px on a phone and 8 px or more from Copy domain (P56). -->
+                <button type="button" data-detail-close data-click="closeCertDetail" class="flex-shrink-0 ml-2 inline-flex items-center justify-center min-w-11 min-h-11 md:min-w-8 md:min-h-8 text-muted hover:text-gray-600 dark:hover:text-gray-200 rounded-lg hover:bg-gray-100 dark:hover:bg-white/5 transition-colors" title="Close" aria-label="Close certificate details">
+                    <i class="fas fa-times text-lg" aria-hidden="true"></i>
                 </button>
             </div>
             <div id="certDetailContent" class="p-6 overflow-y-auto">
@@ -771,10 +850,10 @@
                 <div class="relative">
                     <div class="animate-spin rounded-full h-16 w-16 border-4 border-border border-t-primary mx-auto"></div>
                     <div class="absolute inset-0 flex items-center justify-center">
-                        <i class="fas fa-certificate text-primary text-lg"></i>
+                        <i aria-hidden="true" class="fas fa-certificate text-primary text-lg"></i>
                     </div>
                 </div>
-                <h3 class="mt-4 text-lg font-medium text-foreground" id="loadingTitle">Processing Certificate...</h3>
+                <h2 class="mt-4 text-lg font-medium text-foreground" id="loadingTitle">Processing Certificate...</h2>
                 <p class="mt-2 text-sm text-muted" id="loadingMessage">This may take a few minutes</p>
                 <div class="mt-4 bg-gray-200 dark:bg-gray-600 rounded-full h-2">
                     <div class="bg-primary h-2 rounded-full transition-all duration-1000" id="progressBar" style="width: 0%"></div>
@@ -793,13 +872,13 @@
                     <code id="curlCommandText"></code>
                 </div>
                 <button type="button" data-click="copyFromModal" class="mt-2 inline-flex items-center px-3 py-1 border border-border shadow-sm text-sm font-medium rounded-md text-gray-700 dark:text-gray-200 bg-input hover:bg-gray-50 dark:hover:bg-gray-600">
-                    <i class="fas fa-copy mr-1"></i>
+                    <i aria-hidden="true" class="fas fa-copy mr-1"></i>
                     Copy Command
                 </button>
             </div>
 
             <div class="text-sm text-muted">
-                <p class="mb-2"><strong>Note:</strong> Replace <code class="text-gray-800 dark:text-gray-100">YOUR_API_TOKEN</code> with your actual API bearer token.</p>
+                <p class="mb-2"><strong>Note:</strong> Replace <code class="text-gray-800 dark:text-gray-100">YOUR_API_TOKEN</code> with an operator or admin API key from Settings → API Keys (a viewer key cannot download private keys), or the API Bearer Token.</p>
                 <p class="mb-2"><strong>Usage:</strong> This downloads a ZIP file containing cert.pem, chain.pem, fullchain.pem, and privkey.pem</p>
                 <p><strong>Example extraction:</strong></p>
                 <div class="bg-gray-100 dark:bg-gray-900 text-gray-800 dark:text-gray-100 p-2 rounded text-xs font-mono mt-1">
@@ -816,30 +895,31 @@
     <div id="debugConsole" class="fixed bottom-4 left-4 right-4 bg-black text-green-400 font-mono text-xs rounded-lg shadow-lg border border-gray-600 hidden z-40">
         <div class="flex items-center justify-between p-3 border-b border-gray-600">
             <div class="flex items-center space-x-2">
-                <i class="fas fa-terminal text-green-400"></i>
+                <i aria-hidden="true" class="fas fa-terminal text-green-400"></i>
                 <span class="text-white font-semibold">Deployment Check Debug Console</span>
                 <span class="text-gray-400 text-xs">| Cache: <span id="debug-cache-info">Loading...</span></span>
             </div>
             <div class="flex items-center space-x-2">
                 <button data-click="showCacheStats" class="text-blue-400 hover:text-blue-300" title="Show cache stats" aria-label="Show cache stats">
-                    <i class="fas fa-database"></i>
+                    <i aria-hidden="true" class="fas fa-database"></i>
                 </button>
                 <button data-click="invalidateAllCache" class="text-orange-400 hover:text-orange-300" title="Clear cache" aria-label="Clear cache">
-                    <i class="fas fa-trash"></i>
+                    <i aria-hidden="true" class="fas fa-trash"></i>
                 </button>
                 <button data-click="clearDebugConsole" class="text-yellow-400 hover:text-yellow-300" title="Clear console" aria-label="Clear debug console">
-                    <i class="fas fa-eraser"></i>
+                    <i aria-hidden="true" class="fas fa-eraser"></i>
                 </button>
                 <button data-click="toggleDebugConsole" class="text-gray-400 hover:text-white" title="Close console" aria-label="Close debug console">
-                    <i class="fas fa-times"></i>
+                    <i aria-hidden="true" class="fas fa-times"></i>
                 </button>
             </div>
         </div>
         <div id="debugOutput" class="p-3 max-h-64 overflow-y-auto">
-            <div class="text-gray-500">Debug console ready. Click "Check All" to see deployment check logs...</div>
+            <div class="text-gray-500">Debug console ready. Run the "Check all deployments" action to see deployment check logs...</div>
         </div>
     </div>
 
     <script src="/static/js/client-certs.js"></script>
+    <script src="/static/js/acme-certs.js"></script>
     <script src="/static/js/dashboard.js"></script>
 {% endblock %}

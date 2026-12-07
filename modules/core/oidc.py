@@ -36,6 +36,7 @@ from flask import session as flask_session
 from .auth import active_admin_count, validate_username
 from .secret_refs import SecretReferenceError, resolve_field
 from .settings import _strip_masked_values
+from .structured_logging import scrub_log_value
 from .utils import utc_now
 
 logger = logging.getLogger(__name__)
@@ -95,7 +96,15 @@ def _normalize_oidc_config(raw: dict) -> dict:
 
 
 class OIDCConfigError(ValueError):
-    """Raised when a settings payload fails validation."""
+    """Raised when a settings payload fails validation.
+
+    ``field`` is the setting the refusal is about, so the settings page marks
+    that field rather than guessing it from words in the message (#1511, P61).
+    """
+
+    def __init__(self, message, field=None):
+        super().__init__(message)
+        self.field = field
 
 
 class OIDCManager:
@@ -169,13 +178,18 @@ class OIDCManager:
         in the payload are stripped first so the UI's GET→edit→POST
         round-trip is a no-op for the masked ``client_secret`` field.
         """
+        ok, error, _field = self.update_config_naming_the_field(payload)
+        return ok, error
+
+    def update_config_naming_the_field(self, payload: dict) -> tuple[bool, str | None, str | None]:
+        """As update_config, and on a refusal also the setting it is about, or None."""
         if not isinstance(payload, dict):
-            return False, 'payload must be an object'
+            return False, 'payload must be an object', None
 
         # Strip masked sentinels recursively (covers client_secret).
         cleaned_payload = _strip_masked_values(payload)
         if not isinstance(cleaned_payload, dict):
-            return False, 'payload must be an object'
+            return False, 'payload must be an object', None
 
         # Merge on top of the existing config so partial updates (e.g.
         # toggling `enabled`) don't blow away unrelated fields.
@@ -185,7 +199,7 @@ class OIDCManager:
         try:
             self._validate_config(merged)
         except OIDCConfigError as exc:
-            return False, str(exc)
+            return False, str(exc), exc.field
 
         normalized = _normalize_oidc_config(merged)
 
@@ -200,8 +214,8 @@ class OIDCManager:
 
         ok = self.settings_manager.update(_mutate, 'oidc_config')
         if not ok:
-            return False, 'failed to persist OIDC settings'
-        return True, None
+            return False, 'failed to persist OIDC settings', None
+        return True, None, None
 
     @staticmethod
     def _validate_config(cfg: dict) -> None:
@@ -210,37 +224,45 @@ class OIDCManager:
             issuer = (cfg.get('issuer_url') or '').strip()
             client_id = (cfg.get('client_id') or '').strip()
             if not issuer:
-                raise OIDCConfigError('issuer_url is required when OIDC is enabled')
+                raise OIDCConfigError('issuer_url is required when OIDC is enabled', field='issuer_url')
             parsed = urlparse(issuer)
             if parsed.scheme not in ('https', 'http') or not parsed.netloc:
-                raise OIDCConfigError('issuer_url must be a valid http(s) URL')
+                raise OIDCConfigError('issuer_url must be a valid http(s) URL', field='issuer_url')
             if parsed.scheme == 'http' and parsed.hostname not in ('localhost', '127.0.0.1'):
-                raise OIDCConfigError('issuer_url must use https (except localhost)')
+                raise OIDCConfigError('issuer_url must use https (except localhost)', field='issuer_url')
+            # Never a link-local or cloud-metadata address (loopback stays
+            # allowed for the localhost dev path above).
+            from .pinned_https import UnsafeDestination, refuse_metadata_endpoint
+            try:
+                refuse_metadata_endpoint(issuer)
+            except UnsafeDestination as exc:
+                raise OIDCConfigError(str(exc), field='issuer_url') from exc
             if not client_id:
-                raise OIDCConfigError('client_id is required when OIDC is enabled')
+                raise OIDCConfigError('client_id is required when OIDC is enabled', field='client_id')
 
         default_role = cfg.get('default_role', 'viewer')
         if default_role not in VALID_ROLES:
-            raise OIDCConfigError(f'default_role must be one of {VALID_ROLES}')
+            raise OIDCConfigError(f'default_role must be one of {VALID_ROLES}', field='default_role')
 
         scopes = cfg.get('scopes', DEFAULT_SCOPES)
         if not isinstance(scopes, list) or not all(isinstance(s, str) and s for s in scopes):
-            raise OIDCConfigError('scopes must be a list of non-empty strings')
+            raise OIDCConfigError('scopes must be a list of non-empty strings', field='scopes')
         if 'openid' not in scopes:
-            raise OIDCConfigError("scopes must include 'openid'")
+            raise OIDCConfigError("scopes must include 'openid'", field='scopes')
 
         mappings = cfg.get('role_mappings', [])
         if not isinstance(mappings, list):
-            raise OIDCConfigError('role_mappings must be a list')
+            raise OIDCConfigError('role_mappings must be a list', field='role_mappings')
         for idx, m in enumerate(mappings):
             if not isinstance(m, dict):
-                raise OIDCConfigError(f'role_mappings[{idx}] must be an object')
+                raise OIDCConfigError(f'role_mappings[{idx}] must be an object', field='role_mappings')
             claim_value = m.get('claim_value')
             role = m.get('role')
             if not isinstance(claim_value, str) or not claim_value:
-                raise OIDCConfigError(f'role_mappings[{idx}].claim_value must be a non-empty string')
+                raise OIDCConfigError(f'role_mappings[{idx}].claim_value must be a non-empty string',
+                                      field='role_mappings')
             if role not in VALID_ROLES:
-                raise OIDCConfigError(f'role_mappings[{idx}].role must be one of {VALID_ROLES}')
+                raise OIDCConfigError(f'role_mappings[{idx}].role must be one of {VALID_ROLES}', field='role_mappings')
 
     # ----------------------------------------------------------- Authlib glue
 
@@ -632,7 +654,20 @@ class OIDCManager:
             #    falls through to JIT, where there's no row to take over
             #    so the verification status is irrelevant for safety.
             if cfg.get('link_by_email') and email:
-                existing_by_email = self._find_by_email(users, email)
+                holders = self._users_with_email(users, email)
+                if len(holders) > 1:
+                    # Users from before #1466 can share an address: linking
+                    # one of them would be a guess, and creating another
+                    # user for it a third holder.
+                    outcome['error'] = 'email_ambiguous'
+                    outcome['ambiguous'] = holders
+                    outcome['audit'] = (
+                        'oidc_user_link_refused', holders[0], 'failure',
+                        {'email': email, 'issuer': iss, 'users': holders,
+                         'reason': 'more than one user holds the address'},
+                    )
+                    return
+                existing_by_email = holders[0] if holders else None
                 if existing_by_email:
                     if cfg.get('require_verified_email', True) and not email_is_verified:
                         outcome['error'] = 'email_not_verified'
@@ -671,6 +706,19 @@ class OIDCManager:
                 outcome['error'] = 'provisioning_disabled'
                 return
 
+            holders = self._users_with_email(users, email)
+            if holders:
+                # One address, one user (#1466): a new user for an address
+                # another user holds would be a second holder of it.
+                outcome['error'] = 'email_taken'
+                outcome['taken'] = holders
+                outcome['audit'] = (
+                    'oidc_user_provision_refused', holders[0], 'failure',
+                    {'email': email, 'issuer': iss, 'users': holders,
+                     'reason': 'another user holds the address'},
+                )
+                return
+
             username = self._unique_username(users, username_value)
             users[username] = {
                 'password_hash': '',  # blocks local password login on this row
@@ -700,6 +748,17 @@ class OIDCManager:
         if outcome.get('invalidate_sessions'):
             self.auth_manager.invalidate_sessions_for_user(
                 outcome['invalidate_sessions'])
+
+        if outcome.get('ambiguous'):
+            logger.warning(
+                'SSO sign-in not linked by email: more than one user holds the address (%s). '
+                'Give each user its own address.',
+                ', '.join(scrub_log_value(name) for name in outcome['ambiguous']))
+        if outcome.get('taken'):
+            logger.warning(
+                'SSO sign-in did not create a user: another user holds the address (%s). '
+                'Link that user or give it another address.',
+                ', '.join(scrub_log_value(name) for name in outcome['taken']))
 
         if outcome['audit']:
             op, who, status, details = outcome['audit']
@@ -744,15 +803,18 @@ class OIDCManager:
         return None
 
     @staticmethod
-    def _find_by_email(users: dict, email: str) -> Optional[str]:
+    def _users_with_email(users: dict, email: str) -> list:
+        """Every user holding *email*, compared without case and surrounding spaces."""
         target = (email or '').strip().lower()
         if not target:
-            return None
-        for username, data in users.items():
-            existing = (data.get('email') or '').strip().lower()
-            if existing and existing == target:
-                return username
-        return None
+            return []
+        return [username for username, data in users.items()
+                if (data.get('email') or '').strip().lower() == target]
+
+    @staticmethod
+    def _find_by_email(users: dict, email: str) -> Optional[str]:
+        holders = OIDCManager._users_with_email(users, email)
+        return holders[0] if holders else None
 
     @staticmethod
     def _unique_username(users: dict, candidate: str) -> str:

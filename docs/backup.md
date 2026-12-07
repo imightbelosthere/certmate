@@ -116,7 +116,7 @@ curl -H "Authorization: Bearer your_token" \
 ```
 
 Archives are named `backup_<YYYYmmdd_HHMMSS_ffffff>_<reason>.zip` (UTC), or
-`.zip.enc` when `CERTMATE_BACKUP_PASSPHRASE` is set. The list comes back oldest
+`.zip.enc` when `CERTMATE_BACKUP_PASSPHRASE` is set. The list comes back newest
 first. The answers and the other routes (restore, upload, delete) are in the
 [API reference](./api.md#backups).
 
@@ -172,12 +172,27 @@ restored settings; nothing restarts.
 If nothing reports `can_restore: true`, this instance has no restore point. Set
 `CERTMATE_BACKUP_PASSPHRASE`, take a backup at once, and copy it off the host.
 
-**Onto a new instance:** upload the archive with **Restore From Elsewhere** in
-Settings > Backup, or `POST /api/backups/upload` (admin, `multipart/form-data`,
-field `file`, at most 40 MB). Uploading only stores it, under a name CertMate
-generates; restoring it is a separate step, so an upload never changes anything
-on its own. An encrypted archive needs the same `CERTMATE_BACKUP_PASSPHRASE` on
-the new instance.
+**Onto a new instance:** the new instance must have an owner first. Uploading
+and restoring are admin actions, and while an instance is still in setup mode
+(no first admin, no `API_BEARER_TOKEN`) it refuses them, along with every other
+change but the first admin: a restore in that window would let anyone who
+reached the instance plant settings that outlived setup. So either start the
+new instance with `API_BEARER_TOKEN` set, as the installers do, or open it,
+create the first admin, sign in, and then upload and restore.
+
+Upload the archive with **Restore From Elsewhere** in Settings > Backup, or
+`POST /api/backups/upload` (admin, `multipart/form-data`, field `file`, at most
+40 MB). Uploading only stores it, under a name CertMate generates; restoring it
+is a separate step, so an upload never changes anything on its own. An encrypted
+archive needs the same `CERTMATE_BACKUP_PASSPHRASE` on the new instance.
+
+A restore writes at most **2 GiB** in all, whatever the archive says about its
+members: an archive compresses to a thousandth of its size when it is mostly
+zeros, so the upload limit alone does not bound the disk. A restore that would
+write more stops at the ceiling and reports that it did not complete, and
+nothing restored before it is rolled back (take the pre-restore backup if you
+need to undo it). `CERTMATE_RESTORE_MAX_BYTES` moves the ceiling for an
+instance whose audit log and certificates need more.
 
 ## After a downgrade
 
@@ -185,6 +200,13 @@ Running a version older than the one that wrote `settings.json` is not
 supported, and can leave the configuration broken or accounts missing. CertMate
 logs `DOWNGRADE DETECTED` at startup when it finds this. Run the newer version
 again, or restore an archive that can restore, as above.
+
+An archive that holds a certificate named apart from its domain (API contract
+2.61, [`name` on create](api.md#create-a-certificate)) must not be restored
+into a version older than the one that wrote it. The archive keeps the
+certificate under its name and records the domain as its `host`; an older
+version ignores `host`, so it would ask the CA for the name on the next
+reissue, and probe and check the name instead of the domain.
 
 ## Lost admin password
 

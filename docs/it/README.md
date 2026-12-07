@@ -1,6 +1,6 @@
 # Documentazione CertMate
 
-<!-- CERTMATE-TRANSLATED-FROM bc6b854a04bbb77b -->
+<!-- CERTMATE-TRANSLATED-FROM 01be8ecc91d86434 -->
 
 Benvenuto nella documentazione di CertMate. Questa cartella contiene guide complete per tutte le funzionalità.
 
@@ -28,8 +28,10 @@ Benvenuto nella documentazione di CertMate. Questa cartella contiene guide compl
 - **[Discovery e inventario dei certificati](../discovery-inventory.md)** — discovery via probe/CT-log, inventario, adopt, crypto readiness *(in inglese)*
 - **[Deploy hook](./deploy-hooks.md)** — hook post-emissione: configurazione, test, redazione dell'output, finestre di manutenzione
 - **[Certificati solo CSR](../csr-only-certificates.md)** — emissione e rinnovo quando la chiave privata resta sul dispositivo *(in inglese)*
+- **[Server ACME](../acme-server.md)**: certificati per nomi interni e indirizzi IPv4 a certbot, lego, acme.sh e cert-manager, da una root propria di CertMate *(in inglese)*
 - **[Webhook](../webhooks.md)** — webhook generici: template del payload, autenticazione, verifica della firma *(in inglese)*
 - **[Conformità](./compliance.md)** — catena di audit, attribuzione delle azioni, postura NIS2/eIDAS
+- **[Crittografia post-quantistica](../post-quantum.md)**: cosa fa oggi CertMate con lo scambio di chiavi, i certificati e l'inventario post-quantistici, e cosa non fa *(in inglese)*
 - **[Backup e ripristino](../backup.md)** — i due tipi di archivio, copie fuori dall'host, ripristino, password di amministratore persa *(in inglese)*
 - **[Sonde di deployment](./probes.md)** — verificare che il certificato rinnovato sia davvero servito
 - **[Single sign-on (OIDC)](../sso.md)** — accesso con OpenID Connect, mappatura dei ruoli, provisioning *(in inglese)*
@@ -261,7 +263,7 @@ CertMate è distribuito sotto licenza MIT. Vedere il file LICENSE nel repository
 
 ---
 
-**Versione corrente**: 2.50.1
+**Versione corrente**: 2.63.0
 
 <div align="center">
 

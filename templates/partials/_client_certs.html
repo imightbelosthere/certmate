@@ -1,23 +1,22 @@
 <!-- Client Certificates Partial — included in index.html under "Client" tab -->
+{% from "partials/_page_header.html" import page_header %}
 
 <!-- Stat counters live in the topbar beside the view toggle
      (partials/_dashboard_topbar.html); ccLoadStatistics() fills
-     #totalCount / #activeCount / #revokedCount there.
-     "By Usage" was dropped to match the server's three-counter strip. -->
+     #totalCount / #activeCount / #revokedCount there. -->
 
 <!-- Certificates List -->
 <div class="bg-surface shadow-card rounded-xl overflow-hidden">
-    <div class="px-6 py-4 border-b border-gray-100 dark:border-white/5">
-        <div class="flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3">
-            <h3 class="text-lg font-semibold text-foreground">Client Certificates</h3>
+    <!-- The frame of every page (#1511, P67), as on the server view. -->
+    {% call(slot) page_header('Client Certificates', current_tag='h2', home=false, row='flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3') %}{% if slot == 'actions' %}
             <div class="flex flex-wrap items-center gap-2">
                 <!-- Status + usage as chips (CN/email search lives in the ⌘K
                      palette) and an actions icon group — same vocabulary as the
                      server list header. Counts/filtering are driven by client-certs.js. -->
                 <div class="inline-flex flex-wrap items-center gap-1 rounded-lg border border-border bg-surface-2 p-1" role="group" aria-label="Filter by status">
-                    <button type="button" data-cc-status-chip="" aria-pressed="true" data-click="ccSetStatusFilter" data-args='[""]' class="cm-chip aria-pressed:bg-primary/15 aria-pressed:text-primary aria-pressed:ring-1 aria-pressed:ring-inset aria-pressed:ring-primary/30">All <span class="text-[10px] tabular-nums opacity-70" data-cc-status-count="all"></span></button>
-                    <button type="button" data-cc-status-chip="active" aria-pressed="false" data-click="ccSetStatusFilter" data-args='["active"]' class="cm-chip aria-pressed:bg-green-500/15 aria-pressed:text-success-fg aria-pressed:ring-1 aria-pressed:ring-inset aria-pressed:ring-green-500/30">Active <span class="text-[10px] tabular-nums opacity-70" data-cc-status-count="active"></span></button>
-                    <button type="button" data-cc-status-chip="revoked" aria-pressed="false" data-click="ccSetStatusFilter" data-args='["revoked"]' class="cm-chip aria-pressed:bg-red-500/15 aria-pressed:text-danger-fg aria-pressed:ring-1 aria-pressed:ring-inset aria-pressed:ring-red-500/30">Revoked <span class="text-[10px] tabular-nums opacity-70" data-cc-status-count="revoked"></span></button>
+                    <button type="button" data-cc-status-chip="" aria-pressed="true" data-click="ccSetStatusFilter" data-args='[""]' class="cm-chip aria-pressed:bg-primary/15 aria-pressed:text-primary aria-pressed:ring-1 aria-pressed:ring-inset aria-pressed:ring-primary/30">All <span class="inline-block min-w-[4ch] text-[10px] tabular-nums" data-cc-status-count="all"></span></button>
+                    <button type="button" data-cc-status-chip="active" aria-pressed="false" data-click="ccSetStatusFilter" data-args='["active"]' class="cm-chip aria-pressed:bg-green-500/15 aria-pressed:text-success-strong aria-pressed:ring-1 aria-pressed:ring-inset aria-pressed:ring-green-500/30">Active <span class="inline-block min-w-[4ch] text-[10px] tabular-nums" data-cc-status-count="active"></span></button>
+                    <button type="button" data-cc-status-chip="revoked" aria-pressed="false" data-click="ccSetStatusFilter" data-args='["revoked"]' class="cm-chip aria-pressed:bg-red-500/15 aria-pressed:text-danger-fg aria-pressed:ring-1 aria-pressed:ring-inset aria-pressed:ring-red-500/30">Revoked <span class="inline-block min-w-[4ch] text-[10px] tabular-nums" data-cc-status-count="revoked"></span></button>
                 </div>
                 <div class="inline-flex flex-wrap items-center gap-1 rounded-lg border border-border bg-surface-2 p-1" role="group" aria-label="Filter by usage type">
                     <button type="button" data-cc-usage-chip="" aria-pressed="true" data-click="ccSetUsageFilter" data-args='[""]' class="cm-chip aria-pressed:bg-primary/15 aria-pressed:text-primary aria-pressed:ring-1 aria-pressed:ring-inset aria-pressed:ring-primary/30">All</button>
@@ -29,14 +28,36 @@
                     <button type="button" data-click="ccRefresh" class="cm-icon-btn" title="Refresh the list" aria-label="Refresh client certificate list"><i class="fas fa-arrows-rotate" aria-hidden="true"></i></button>
                 </div>
             </div>
-        </div>
-    </div>
+    {% elif slot == 'below' %}
+        <!-- What a server that checks these certificates has to have (P45):
+             both routes answered and nothing linked to them. The CRL is
+             offered as PEM only: /api/crl/download/der answers 404 while the
+             CRL lists no certificate. -->
+        <p class="text-xs text-muted mt-2" id="ccTrustMaterial">
+            A server that checks them needs the
+            <a href="/api/client-certs/ca" class="text-primary hover:underline">CA certificate</a>
+            to trust them and the
+            <a href="/api/crl/download/pem" class="text-primary hover:underline">CRL (PEM)</a>
+            to refuse revoked ones.
+        </p>
+    {% endif %}{% endcall %}
 
-    <div class="overflow-x-auto">
+    <!-- Loading is said outside the table, and the table is shown with its
+         first rows (ccRenderCertificates). As a row inside it, the loading
+         text sized the columns its own way: on a phone the headers wrapped
+         onto two lines for it and one for the rows, and the rows then
+         appeared 16 px above where the loading row had been. -->
+    <div id="clientCertificatesLoading" class="px-6 py-8 text-center text-muted">Loading certificates...</div>
+    <div id="clientCertificatesTable" class="hidden overflow-x-auto">
         <table class="min-w-full divide-y divide-border">
-            <thead class="bg-gray-50/80 dark:bg-gray-700/60 backdrop-blur-md sticky top-0 z-10">
+            <!-- Header and pager are `invisible` until ccRenderCertificates()
+                 draws the first list, as on the server view (index.html): the
+                 loading row spans every column, so the columns are sized
+                 differently for it, and the pager under it would be pushed down
+                 by the rows. They appear with the rows, where they stay. -->
+            <thead id="clientCertificatesHead" class="invisible bg-gray-50/80 dark:bg-gray-700/60 backdrop-blur-md sticky top-0 z-10">
                 <tr>
-                    <th id="cc-sort-th-common_name" scope="col" aria-sort="none" class="px-6 py-3 text-left text-xs font-medium text-muted uppercase tracking-wider">
+                    <th id="cc-sort-th-common_name" scope="col" aria-sort="none" class="px-4 md:px-6 py-3 text-left text-xs font-medium text-muted uppercase tracking-wider">
                         <button type="button" data-click="ccSortCertificates" data-args='["common_name"]' class="inline-flex items-center uppercase tracking-wider hover:text-foreground focus:outline-none focus:ring-2 focus:ring-primary focus:ring-inset rounded">Common Name <i class="fas fa-sort ml-1 text-gray-400" id="cc-sort-icon-common_name" aria-hidden="true"></i></button>
                     </th>
                     <th id="cc-sort-th-email" scope="col" aria-sort="none" class="px-6 py-3 text-left text-xs font-medium text-muted uppercase tracking-wider hidden md:table-cell">
@@ -48,21 +69,19 @@
                     <th id="cc-sort-th-created_at" scope="col" aria-sort="none" class="px-6 py-3 text-left text-xs font-medium text-muted uppercase tracking-wider hidden lg:table-cell">
                         <button type="button" data-click="ccSortCertificates" data-args='["created_at"]' class="inline-flex items-center uppercase tracking-wider hover:text-foreground focus:outline-none focus:ring-2 focus:ring-primary focus:ring-inset rounded">Created <i class="fas fa-sort ml-1 text-gray-400" id="cc-sort-icon-created_at" aria-hidden="true"></i></button>
                     </th>
-                    <th id="cc-sort-th-expires_at" scope="col" aria-sort="none" class="px-6 py-3 text-left text-xs font-medium text-muted uppercase tracking-wider">
+                    <th id="cc-sort-th-expires_at" scope="col" aria-sort="none" class="px-4 md:px-6 py-3 text-left text-xs font-medium text-muted uppercase tracking-wider">
                         <button type="button" data-click="ccSortCertificates" data-args='["expires_at"]' class="inline-flex items-center uppercase tracking-wider hover:text-foreground focus:outline-none focus:ring-2 focus:ring-primary focus:ring-inset rounded">Expires <i class="fas fa-sort ml-1 text-gray-400" id="cc-sort-icon-expires_at" aria-hidden="true"></i></button>
                     </th>
-                    <th id="cc-sort-th-status" scope="col" aria-sort="none" class="px-6 py-3 text-left text-xs font-medium text-muted uppercase tracking-wider">
+                    <th id="cc-sort-th-status" scope="col" aria-sort="none" class="px-6 py-3 text-left text-xs font-medium text-muted uppercase tracking-wider hidden md:table-cell">
                         <button type="button" data-click="ccSortCertificates" data-args='["status"]' class="inline-flex items-center uppercase tracking-wider hover:text-foreground focus:outline-none focus:ring-2 focus:ring-primary focus:ring-inset rounded">Status <i class="fas fa-sort ml-1 text-gray-400" id="cc-sort-icon-status" aria-hidden="true"></i></button>
                     </th>
-                    <th scope="col" class="px-6 py-3 text-right text-xs font-medium text-muted uppercase tracking-wider">Actions</th>
+                    <th scope="col" class="px-6 py-3 text-right text-xs font-medium text-muted uppercase tracking-wider hidden md:table-cell">Actions</th>
                 </tr>
             </thead>
-            <tbody id="certTableBody" class="divide-y divide-border">
-                <tr><td colspan="7" class="px-6 py-8 text-center text-muted">Loading certificates...</td></tr>
-            </tbody>
+            <tbody id="certTableBody" class="divide-y divide-border"></tbody>
         </table>
     </div>
-    <nav class="flex flex-wrap items-center justify-between gap-3 px-6 py-3 border-t border-border text-sm" aria-label="Client certificate pages">
+    <nav id="clientCertificatePager" class="invisible flex flex-wrap items-center justify-between gap-3 px-6 py-3 border-t border-border text-sm" aria-label="Client certificate pages">
         <div class="flex items-center gap-2">
             <label for="clientCertificatePageSize" class="text-muted">Per page</label>
             <select id="clientCertificatePageSize" data-change="ccChangePageSize" data-pass="el" class="border border-border rounded bg-input text-foreground px-2 py-1">
@@ -81,28 +100,56 @@
 
 <!-- Modal for certificate details -->
 <div id="certModal" class="hidden fixed inset-0 bg-gray-900/50 backdrop-blur-sm flex items-center justify-center z-50 p-4 sm:p-6"
-     role="dialog" aria-modal="true" aria-labelledby="certModalTitle" data-click="closeCertModal" data-self>
+     role="dialog" aria-modal="true" aria-labelledby="certModalTitle" data-click="closeCertModal" data-self data-focus-trap>
     <div class="bg-surface rounded-2xl shadow-elevated w-full max-w-lg max-h-[90vh] flex flex-col overflow-hidden">
         <div class="flex-shrink-0 flex justify-between items-center gap-2 px-6 py-4 border-b border-gray-100 dark:border-white/5">
-            <h3 id="certModalTitle" class="text-base font-semibold font-mono text-foreground whitespace-nowrap overflow-x-auto min-w-0">Certificate Details</h3>
-            <button type="button" data-click="closeCertModal" class="flex-shrink-0 text-gray-400 hover:text-foreground p-1 rounded-lg hover:bg-hover transition-colors" aria-label="Close dialog">
-                <i class="fas fa-times text-lg"></i>
+            <h2 id="certModalTitle" class="text-base font-semibold font-mono text-foreground whitespace-nowrap overflow-x-auto min-w-0">Certificate Details</h2>
+            <button type="button" data-click="closeCertModal" class="flex-shrink-0 inline-flex items-center justify-center min-w-11 min-h-11 md:min-w-8 md:min-h-8 text-muted hover:text-foreground rounded-lg hover:bg-hover transition-colors" aria-label="Close dialog">
+                <i class="fas fa-times text-lg" aria-hidden="true"></i>
             </button>
         </div>
         <div id="modalContent" class="px-6 py-4 overflow-y-auto"></div>
-        <div class="flex-shrink-0 flex flex-wrap gap-2 px-6 py-3 border-t border-border">
+        <!-- Renew and Revoke are here as well as in the row: below md the row
+             has no Actions column, and this dialog is what a tap on the name
+             opens. ccShowCertDetails hides Revoke for a revoked certificate. -->
+        <div class="flex-shrink-0 flex flex-wrap gap-2 px-6 pt-3 border-t border-border">
+            <button type="button" data-click="ccRenewShownCert" class="btn btn-secondary flex-1 min-w-[6rem]">
+                <i class="fas fa-sync mr-1.5" aria-hidden="true"></i>Renew
+            </button>
+            <button type="button" id="certModalRevoke" data-click="ccRevokeShownCert" class="btn btn-danger flex-1 min-w-[6rem]">
+                <i class="fas fa-ban mr-1.5" aria-hidden="true"></i>Revoke
+            </button>
+        </div>
+        <div class="flex-shrink-0 flex flex-wrap gap-2 px-6 py-3">
             <button type="button" data-click="downloadCertFile" data-args='["crt"]' aria-label="Download certificate file" class="btn btn-primary flex-1 min-w-[6rem]">
-                <i class="fas fa-download mr-1.5"></i> .crt
+                <i aria-hidden="true" class="fas fa-download mr-1.5"></i> .crt
             </button>
             <button type="button" data-click="downloadCertFile" data-args='["key"]' aria-label="Download private key file (keep secret)" title="Private key — keep it secret" class="btn btn-secondary flex-1 min-w-[6rem] text-warning-fg">
-                <i class="fas fa-key mr-1.5"></i> .key
+                <i aria-hidden="true" class="fas fa-key mr-1.5"></i> .key
             </button>
             <button type="button" data-click="downloadCertFile" data-args='["csr"]' aria-label="Download CSR file" class="btn btn-secondary flex-1 min-w-[6rem]">
-                <i class="fas fa-download mr-1.5"></i> .csr
+                <i aria-hidden="true" class="fas fa-download mr-1.5"></i> .csr
             </button>
+            <!-- The .pfx is encrypted with the PFX password in Settings, and
+                 refused without one. The button looked available and said so
+                 only in a toast after the click (P49): without a password it
+                 is drawn unavailable, with the reason and where to set it. -->
+            {% if pfx_password_set %}
             <button type="button" data-click="downloadCertFile" data-args='["pfx"]' aria-label="Download PKCS#12 bundle (certificate and private key, encrypted with the PFX password from Settings)" title="PKCS#12 bundle for Windows / browsers — encrypted with the PFX password set in Settings → General" class="btn btn-secondary flex-1 min-w-[6rem] text-warning-fg">
-                <i class="fas fa-file-archive mr-1.5"></i> .pfx
+                <i aria-hidden="true" class="fas fa-file-archive mr-1.5"></i> .pfx
             </button>
+            {% else %}
+            <button type="button" aria-disabled="true" aria-label="Download PKCS#12 bundle: needs a PFX password" aria-describedby="ccPfxNeedsPassword" class="btn btn-secondary flex-1 min-w-[6rem] opacity-50 cursor-not-allowed">
+                <i class="fas fa-file-archive mr-1.5" aria-hidden="true"></i> .pfx
+            </button>
+            <p id="ccPfxNeedsPassword" class="w-full text-xs text-muted">
+                {% if (current_user or {}).get('role') == 'admin' %}
+                The .pfx needs a PFX password: set one in <a href="/settings#general" class="text-primary hover:underline">Settings → General</a>.
+                {% else %}
+                The .pfx needs a PFX password, which an admin sets in Settings → General.
+                {% endif %}
+            </p>
+            {% endif %}
         </div>
     </div>
 </div>

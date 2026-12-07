@@ -20,6 +20,10 @@ Two safety mechanisms, belt and suspenders:
    loudly instead of quietly issuing a trusted cert.
 """
 import os
+import time
+
+# Seconds between one try and the next while the CA says it is busy.
+BUSY_WAITS = (30, 60, 120)
 
 # Default to STAGING. Override with CERTMATE_E2E_CA_PROVIDER=letsencrypt for a
 # deliberate production run (rare, and never in CI).
@@ -87,6 +91,12 @@ _CA_TRANSIENTS = (
     "timeout during connect",
     "the server experienced an internal error",
     "server experienced an internal error",
+    # The CA accepted the order and the challenges, then at finalize reported it
+    # could not find the authorizations it had just granted: staging pruned or
+    # lost them under load. A CertMate authorization defect fails earlier, at
+    # challenge validation, with a different message; this exact finalize phrase
+    # is the CA losing its own state, not us.
+    "authorizations for these identifiers not found",
 )
 
 
@@ -107,3 +117,28 @@ def skip_if_the_ca_was_unavailable(job):
                 f"Let's Encrypt staging declined the order ({phrase}); this is "
                 f"the CA refusing to serve, not a CertMate defect"
             )
+
+
+def issue_or_skip(fn, *args, **kwargs):
+    """Run a raising issuance or renewal; a CA-side refusal becomes a skip.
+
+    create_certificate and renew_certificate RAISE on failure rather than
+    return a job dict, so skip_if_the_ca_was_unavailable never sees the error
+    when a test asserts their result directly. This runs the call and routes a
+    failure through the same narrow classifier: a CA transient skips with the
+    reason, anything else re-raises and stays a failure, so a CertMate defect is
+    never swallowed. Returns whatever the call returns on success.
+
+    A busy CA is asked again first, after the waits in BUSY_WAITS, as it asks
+    to be ("Service busy; retry later"): one refusal in the release gate says
+    nothing about the issuance, and skipping it proves nothing either.
+    """
+    for wait in (*BUSY_WAITS, None):
+        try:
+            return fn(*args, **kwargs)
+        except Exception as exc:
+            error = str(exc)
+            if wait is None or "service busy" not in error.lower():
+                skip_if_the_ca_was_unavailable({"status": "failed", "error": error})
+                raise
+            time.sleep(wait)

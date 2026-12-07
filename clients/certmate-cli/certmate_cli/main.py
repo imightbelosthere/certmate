@@ -21,7 +21,7 @@ import typer
 from rich.console import Console
 from rich.table import Table
 
-from certmate import Client, CertMateError, Job
+from certmate import CertMateError, Client, Job, UnsupportedByServer
 
 app = typer.Typer(no_args_is_help=True, add_completion=False,
                   help="CertMate — the SSL certificate lifecycle from your terminal.")
@@ -86,7 +86,7 @@ def _main(
     url: Optional[str] = typer.Option(None, "--url", envvar="CERTMATE_URL",
                                       help="CertMate base URL (default http://localhost:8000)."),
     token: Optional[str] = typer.Option(None, "--token", envvar="CERTMATE_TOKEN",
-                                        help="API bearer token. Prefer the CERTMATE_TOKEN "
+                                        help="API key or API Bearer Token. Prefer the CERTMATE_TOKEN "
                                              "environment variable: --token is visible to other "
                                              "local processes (ps) and shell history."),
     # Lives on THIS callback rather than a second one: Typer keeps only one
@@ -207,6 +207,10 @@ def cert_info(ctx: typer.Context, domain: str):
     """Show a certificate's details."""
     c = _run(lambda: _client(ctx).get_certificate(domain))
     out.print(f"[bold]{c.domain}[/]")
+    if c.host and c.host != c.domain:
+        # Where it is served, when that is not its name: an IP certificate's
+        # address, or the host a certificate named apart from it is for.
+        out.print(f"  host:        {c.host}")
     if c.has_expired() is True:
         remaining = "[red]expired[/]"
     elif c.days_until_expiry is None:
@@ -233,6 +237,12 @@ def cert_create(
     dns: Optional[str] = typer.Option(None, "--dns", help="DNS provider (e.g. cloudflare)."),
     ca: Optional[str] = typer.Option(None, "--ca", help="CA provider (e.g. letsencrypt)."),
     san: Optional[str] = typer.Option(None, "--san", help="Comma-separated SAN domains."),
+    # A str with an empty default, not Optional: typer reads the annotation at
+    # runtime, and `str | None` is not one on Python 3.9.
+    name: str = typer.Option(
+        "", "--name",
+        help="Name the certificate apart from its domain, for a second certificate for it "
+             "(server API contract 2.61 or later)."),
     wait: bool = typer.Option(True, "--wait/--no-wait", help="Wait for issuance to finish."),
     dry_run: bool = typer.Option(False, "--dry-run",
                                  help="Validate inputs and preflight the DNS provider WITHOUT issuing."),
@@ -242,6 +252,8 @@ def cert_create(
     # bogus "" SAN entry — mirrors cert_reissue.
     sans: List[str] = [s.strip() for s in san.split(",") if s.strip()] if san else []
     client = _client(ctx)
+    # What it is issued as: the domain, and the name it is given apart from it.
+    issued_as = f"{domain} as {name}" if name else domain
 
     if dry_run:
         problems = []
@@ -250,6 +262,16 @@ def cert_create(
         for s in sans:
             if not _DOMAIN_RE.match(s):
                 problems.append(f"SAN {s!r} does not look valid")
+        if name:
+            # The server's rule (#1149): the shape of a DNS name, never a wildcard.
+            if not _DOMAIN_RE.match(name) or name.startswith("*."):
+                problems.append(f"name {name!r} is not a DNS name")
+            try:
+                client.require_contract("2.61", "name")
+            except UnsupportedByServer as e:
+                problems.append(str(e))
+            except CertMateError as e:
+                _die(str(e))
         if dns:
             res = _run(lambda: client.test_dns_provider(dns))
             ok = bool(res.get("success", res.get("ok", True)))
@@ -261,23 +283,23 @@ def cert_create(
             out.print("[dim]No --dns given; skipping provider preflight.[/]")
         if problems:
             _die("dry-run found issues:\n  - " + "\n  - ".join(problems))
-        out.print(f"[green]dry-run OK[/] — would issue [bold]{domain}[/]"
+        out.print(f"[green]dry-run OK[/] — would issue [bold]{issued_as}[/]"
                   f"{(' (+' + str(len(sans)) + ' SAN)') if sans else ''}"
                   f"{(' via ' + dns) if dns else ''}{(' on ' + ca) if ca else ''}. Nothing issued.")
         return
 
     def _issue():
-        with out.status(f"Issuing [bold]{domain}[/] …") as status:
+        with out.status(f"Issuing [bold]{issued_as}[/] …") as status:
             def _progress(j: Job):
                 if j.status:
-                    status.update(f"Issuing [bold]{domain}[/] … [{j.status}]")
+                    status.update(f"Issuing [bold]{issued_as}[/] … [{j.status}]")
             return client.create_certificate(
                 domain, dns_provider=dns, ca_provider=ca, san_domains=sans or None,
-                wait=wait, on_progress=_progress)
+                name=name or None, wait=wait, on_progress=_progress)
 
     job = _run(_issue)
     if wait:
-        out.print(f"[green]issued[/] [bold]{domain}[/]"
+        out.print(f"[green]issued[/] [bold]{issued_as}[/]"
                   f"{(' (' + job.status + ')') if job.status else ''}.")
     else:
         out.print(f"[yellow]accepted[/] — job [bold]{job.job_id}[/] "
@@ -408,12 +430,29 @@ def cert_download(
 
 @cert_app.command("reissue")
 def cert_reissue(ctx: typer.Context, domain: str,
-                 san: Optional[str] = typer.Option(None, "--san", help="Comma-separated SAN domains.")):
-    """Reissue a certificate (e.g. to change its SAN list)."""
+                 san: Optional[str] = typer.Option(None, "--san", help="Comma-separated SAN domains."),
+                 # Optional with a None default, unlike --name: the field has
+                 # three meanings, and an explicit '' (`--ca-account ''` or
+                 # `--ca-account=`) must stay apart from not giving the option.
+                 # Optional and not `str | None`, which ruff asks for: typer
+                 # reads the annotation at runtime, and the CLI runs on 3.9.
+                 ca_account: Optional[str] = typer.Option(  # noqa: UP045
+                     None, "--ca-account",
+                     help="The CA account to reissue under: an account id, or '' for the CA's "
+                          "default account. Leave it out to keep the account the certificate "
+                          "was issued under (server API contract 2.76 or later).")):
+    """Reissue a certificate (e.g. to change its SAN list or its CA account)."""
     body = {}
     if san is not None:
         body["san_domains"] = [s.strip() for s in san.split(",") if s.strip()]
-    _run(lambda: _client(ctx).reissue_certificate(domain, **body))
+    client = _client(ctx)
+    if ca_account is not None:
+        # A server before 2.76 does not refuse the field, it ignores it and
+        # keeps the recorded account: the reissue would run under the account
+        # this option was given to change. Ask first, and send nothing if so.
+        _run(lambda: client.require_contract("2.76", "ca_account_id"))
+        body["ca_account_id"] = ca_account
+    _run(lambda: client.reissue_certificate(domain, **body))
     out.print(f"[green]reissued[/] {domain}.")
 
 

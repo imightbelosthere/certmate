@@ -6,6 +6,7 @@ and the creation of configuration files for certbot DNS plugins. They do not
 depend on the Flask application context or global configuration variables.
 """
 import dataclasses
+import ipaddress
 import json
 import logging
 import os
@@ -247,6 +248,138 @@ def validate_domain(domain: str) -> Tuple[bool, str]:
     return True, domain
 
 
+def is_ip_identifier(value: str) -> bool:
+    """True when *value* is an IP-address literal rather than a domain name.
+
+    A certificate identifier is a domain name everywhere today. Let's Encrypt
+    also issues for an IP address, but only in the short-lived profile and only
+    over HTTP-01 (#1130). This is the one place that classifies which kind a
+    request carries, so the issuance path can branch on it without re-parsing.
+    Accepts IPv6 too (so the issuance path can recognise and then refuse it with
+    a reason); validate_ip_identifier is what decides issuability.
+    """
+    try:
+        ipaddress.ip_address(str(value).strip())
+        return True
+    except ValueError:
+        return False
+
+
+def validate_ip_identifier(value: str) -> tuple[bool, str]:
+    """Validate an IP-address certificate identifier (#1130).
+
+    Returns ``(True, canonical)`` for a globally-routable IPv4 literal, else
+    ``(False, reason)``.
+
+    IPv6 is refused for now: an IPv6 literal's colons cannot be one path
+    segment, and the certificate-name-separate-from-the-domain split that would
+    fix that is #854, so IPv6 IP certificates wait on it.
+
+    Only globally-routable addresses are accepted. Let's Encrypt validates an IP
+    over HTTP-01 by connecting to it, so a private, loopback, link-local, CGNAT,
+    multicast, unspecified or otherwise reserved address (the RFC 5737
+    documentation ranges included) could never be validated; refusing it here
+    names the reason instead of failing deep in issuance.
+    """
+    if not value or not isinstance(value, str):
+        return False, "IP address is required and must be a string."
+    text = value.strip()
+    try:
+        ip = ipaddress.ip_address(text)
+    except ValueError:
+        return False, f"Not a valid IP address: {text!r}."
+    if ip.version == 6:
+        return False, (
+            "IPv6 certificate identifiers are not supported yet: an IPv6 "
+            "literal cannot be a certificate name on disk, which waits on #854.")
+    # is_global already excludes private, loopback, link-local, CGNAT,
+    # unspecified and the reserved/documentation ranges, but it is True for
+    # multicast (224.0.0.0/4), which is not a host that could answer HTTP-01.
+    if ip.is_multicast or not ip.is_global:
+        return False, (
+            f"{ip} is not a globally-routable unicast address, so Let's Encrypt "
+            "could not validate it over HTTP-01.")
+    return True, str(ip)
+
+
+def cert_name_for_ip(value: str) -> str:
+    """The on-disk lineage name for an IP identifier: ``192.0.2.1`` -> ``ip-192-0-2-1``.
+
+    A certificate is keyed on its name, which for a DNS certificate is the
+    domain. An IP has no domain, so it gets a derived name that is a single safe
+    path segment (``domain_paths.is_path_safe_segment``): the dots become dashes
+    so the whole address reads as one segment. IPv4 only, as validate_ip_identifier
+    accepts only IPv4 for now.
+    """
+    return "ip-" + str(value).strip().replace(".", "-")
+
+
+_IP_CERT_NAME_RE = re.compile(r'^ip-(\d{1,3})-(\d{1,3})-(\d{1,3})-(\d{1,3})\Z')
+
+
+def ip_for_cert_name(name: str) -> str | None:
+    """The address an IP certificate's name stands for: ``ip-192-0-2-1`` -> ``192.0.2.1``.
+
+    The inverse of cert_name_for_ip, and the one test of whether a certificate
+    name is an IP certificate's. None for anything else. A DNS name can never
+    match, since a domain has a dot and this name has none; and only the
+    canonical spelling does, since IPv4Address refuses a leading zero
+    (``ip-010-0-0-1``), so no second name can stand for the same address.
+
+    It answers what the name is, not whether the address could be issued for
+    today: that is validate_ip_identifier's question, asked at issuance.
+    """
+    if not isinstance(name, str):
+        return None
+    match = _IP_CERT_NAME_RE.match(name)
+    if not match:
+        return None
+    try:
+        return str(ipaddress.IPv4Address('.'.join(match.groups())))
+    except ValueError:
+        return None
+
+
+def certificate_host(name: str, metadata: Any = None) -> str:
+    """Where the certificate named *name* is served: what to connect to, probe
+    or look up for it.
+
+    A certificate's name identifies it (its directory, its settings entry, the
+    routes about it) and is its host unless something says otherwise (#854).
+    Two things do: its *metadata* (``metadata.json``) carrying ``host``, for a
+    certificate named apart from its domain, and the name of an IP
+    certificate, ``ip-<dashed>``, which is served at the address. Every place
+    that goes looking for a certificate asks this rather than using the name
+    as a host, which found a host called ``ip-203-0-113-5``.
+
+    A ``host`` that is not a host name is not used, and the name stands, as it
+    would with no metadata.
+    """
+    host = metadata.get('host') if isinstance(metadata, dict) else None
+    if isinstance(host, str):
+        # Imported here, not at the top: this module has no intra-package
+        # imports at module level (see the note under its imports).
+        from .domain_paths import DOMAIN_RE
+        if DOMAIN_RE.match(host):
+            return host
+    return ip_for_cert_name(name) or name
+
+
+def validate_certificate_name(name: str) -> tuple[bool, str]:
+    """Validate the name of a certificate that exists, or is registered.
+
+    A certificate is named for its domain, or for its address when it is an IP
+    certificate (#1130), whose name is the derived ``ip-<dashed>``. Returns
+    ``(True, name)`` with the domain normalised as validate_domain does, else
+    ``(False, reason)``. For the checks that ask about a name CertMate gave a
+    certificate: a settings entry, a lineage to repair, a reissue. A new
+    certificate's name is still a domain or an address, never this form.
+    """
+    if ip_for_cert_name(name):
+        return True, name
+    return validate_domain(name)
+
+
 def find_covering_zone(fqdn: str, zones: List[str]) -> Optional[str]:
     """Return the longest zone in *zones* that covers *fqdn*, or None.
 
@@ -464,6 +597,11 @@ _ACME_RATE_LIMIT_MARKERS = (
     'too many currently pending authorizations',
     'too many new orders',
     'too many registrations',
+    # Let's Encrypt's registrations limit: "too many new registrations (10)
+    # from this IP address" (UX audit P22, review). Its rate-limit answers
+    # also point at its rate-limits page.
+    'too many new registrations',
+    'letsencrypt.org/docs/rate-limits',
 )
 
 
@@ -648,6 +786,19 @@ def _create_config_file(plugin_name: str, content: str, suffix: str = ".ini") ->
         f.write(content)
     return config_file
 
+def create_eab_config(eab_kid: str, eab_hmac_key: str) -> Path:
+    """A certbot config file (``-c``) holding a CA account's EAB pair (#1461).
+
+    certbot logs its command line to its own log on every run; the contents of
+    a config file it is given are not logged.
+    """
+    for value in (eab_kid, eab_hmac_key):
+        if '\n' in value or '\r' in value:
+            raise ValueError("An EAB credential cannot contain a line break")
+    return _create_config_file(
+        "certbot-eab", f"eab-kid = {eab_kid}\neab-hmac-key = {eab_hmac_key}\n")
+
+
 def create_cloudflare_config(token: str) -> Path:
     """Create Cloudflare credentials file."""
     return _create_config_file("cloudflare", f"dns_cloudflare_api_token = {token}\n")
@@ -744,10 +895,19 @@ def _sweep_orphaned_files(directory: Path, pattern: str, max_age_seconds: int = 
     except OSError:
         pass
 
-def create_powerdns_config(api_url: str, api_key: str) -> Path:
-    """Create PowerDNS credentials file."""
-    content = f"dns_powerdns_api_url = {api_url}\ndns_powerdns_api_key = {api_key}\n"
-    return _create_config_file("powerdns", content)
+def create_powerdns_config(api_url: str, api_key: str, server_id: str = '') -> Path:
+    """Write the config ``powerdns_dns_hook`` reads, and return its path.
+
+    PowerDNS DNS-01 is answered by CertMate's own manual hook, not by
+    ``certbot-dns-powerdns``, which no environment holding CertMate's pins can
+    install. JSON, 0600, one per operation, removed by the caller when the
+    operation ends. ``server_id`` is written only when set; the hook uses
+    ``localhost`` otherwise, as PowerDNS does.
+    """
+    config = {'api_url': api_url, 'api_key': api_key}
+    if str(server_id or '').strip():
+        config['server_id'] = str(server_id).strip()
+    return _create_config_file("powerdns", json.dumps(config), suffix=".json")
 
 def create_digitalocean_config(api_token: str) -> Path:
     """Create DigitalOcean DNS credentials file."""
@@ -1127,7 +1287,7 @@ def repair_certbot_renewal_paths(domain_dir: Union[str, Path], domain: str) -> b
     # at module level (see the note under its imports), and domain_paths is
     # the one home of the certificate layout (#1146).
     from .domain_paths import renewal_conf
-    shape_ok, _ = validate_domain(domain)
+    shape_ok, _ = validate_certificate_name(domain)
     if not shape_ok:
         return False
     domain_dir = Path(domain_dir)
@@ -1196,8 +1356,9 @@ def repair_certbot_lineage_symlinks(domain_dir: Union[str, Path], domain: str) -
     # two-element tuple is always truthy, so `if not validate_domain(domain)`
     # could not fire for any input — the shape check described above has
     # never run. The containment check below (`_inside`) is the one that has
-    # been doing the work; this restores the first of the two.
-    shape_ok, _ = validate_domain(domain)
+    # been doing the work; this restores the first of the two. An IP
+    # certificate's lineage is named ip-<dashed> (#1130) and is repaired too.
+    shape_ok, _ = validate_certificate_name(domain)
     if not shape_ok:
         return False
 

@@ -7,6 +7,9 @@
 
     var escapeHtml = CertMate.escapeHtml;
     var currentCertId = null;
+    // What had focus when the details dialog opened: focus goes back there
+    // when it closes (P14).
+    var certModalOpener = null;
     var certificatesData = [];
     var ccPage = 1;
     var ccPageSize = 25;
@@ -109,9 +112,18 @@
             .then(function(r) { return r.json(); })
             .then(function(stats) {
                 var el = function(id) { return document.getElementById(id); };
+                // A count and its colour together, muted at zero as on the
+                // Server strip (P65): "0 Revoked" was red and "0 Active" green.
+                var counter = function (id, value, earned) {
+                    var node = el(id);
+                    if (!node) return;
+                    node.textContent = value;
+                    node.classList.toggle('text-muted', value === 0);
+                    node.classList.toggle(earned, value > 0);
+                };
                 if (el('totalCount')) el('totalCount').textContent = stats.total || 0;
-                if (el('activeCount')) el('activeCount').textContent = stats.active || 0;
-                if (el('revokedCount')) el('revokedCount').textContent = stats.revoked || 0;
+                counter('activeCount', stats.active || 0, 'text-success-fg');
+                counter('revokedCount', stats.revoked || 0, 'text-danger-fg');
                 // Status filter chip counts (mirror the server chips).
                 var setChipCount = function (k, v) { var c = document.querySelector('[data-cc-status-count="' + k + '"]'); if (c) { c.textContent = v; } };
                 setChipCount('all', stats.total || 0);
@@ -141,6 +153,16 @@
     function ccRenderCertificates() {
         var tbody = document.getElementById('certTableBody');
         if (!tbody) return;
+        // The table, its header and its pager wait for the first list, while
+        // the loading line says so (see _client_certs.html).
+        var loading = document.getElementById('clientCertificatesLoading');
+        if (loading) loading.classList.add('hidden');
+        var table = document.getElementById('clientCertificatesTable');
+        if (table) table.classList.remove('hidden');
+        var head = document.getElementById('clientCertificatesHead');
+        if (head) head.classList.remove('invisible');
+        var pager = document.getElementById('clientCertificatePager');
+        if (pager) pager.classList.remove('invisible');
         // The chips filter what was loaded, before pagination; free-text CN/email
         // search lives in the global ⌘K palette.
         var filtered = ccApplySort(certificatesData.filter(function (cert) {
@@ -162,22 +184,26 @@
         if (next) next.disabled = ccPage >= pages;
         if (filtered.length === 0) {
             // Distinguish "none exist yet" (offer a CTA) from "none match the
-            // active usage/status filter" (offer a reorientation hint).
-            var isFiltered = ccCurrentUsage || ccCurrentStatus;
+            // active usage/status filter" (offer a reorientation hint). A filter
+            // only explains an empty list when there is something for it to
+            // hide: the list opens with "Active" pressed (#562), and with no
+            // certificate at all that read as filtered, so a fresh instance
+            // never showed the button that creates the first one.
+            var isFiltered = certificatesData.length > 0 && (ccCurrentUsage || ccCurrentStatus);
             if (isFiltered) {
                 tbody.innerHTML = '<tr><td colspan="7" class="px-6 py-12">' +
                     '<div class="mx-auto max-w-sm text-center">' +
                     '<div class="mx-auto h-14 w-14 flex items-center justify-center bg-surface-2 rounded-full mb-3"><i class="fas fa-filter text-gray-400 text-xl" aria-hidden="true"></i></div>' +
-                    '<h3 class="text-base font-medium text-foreground mb-1">No matching client certificates</h3>' +
+                    '<h3 class="tracking-[-0.02em] text-base font-medium text-foreground mb-1">No matching client certificates</h3>' +
                     '<p class="text-sm text-muted">Try a different usage or status filter.</p>' +
                     '</div></td></tr>';
             } else {
                 tbody.innerHTML = '<tr><td colspan="7" class="px-6 py-12">' +
                     '<div class="mx-auto max-w-sm text-center">' +
                     '<div class="mx-auto h-16 w-16 flex items-center justify-center bg-info-surface rounded-full mb-4"><i class="fas fa-id-card text-blue-500 text-2xl" aria-hidden="true"></i></div>' +
-                    '<h3 class="text-lg font-medium text-foreground mb-2">No client certificates yet</h3>' +
+                    '<h3 class="tracking-[-0.02em] text-lg font-medium text-foreground mb-2">No client certificates yet</h3>' +
                     '<p class="text-muted mb-6">Issue mTLS / client identity certificates for VPN access, API authentication, or user login.</p>' +
-                    '<button type="button"' + CertMate.does('click', 'openCertDrawer', ['client']) + 'class="inline-flex items-center px-4 py-2 border border-transparent text-sm font-medium rounded-md shadow-sm text-white bg-primary hover:bg-secondary"><i class="fas fa-plus mr-2" aria-hidden="true"></i>New Client Certificate</button>' +
+                    '<button type="button"' + CertMate.does('click', 'openCertDrawer', ['client']) + 'class="btn btn-primary"><i class="fas fa-plus mr-2" aria-hidden="true"></i>New Client Certificate</button>' +
                     '</div></td></tr>';
             }
             return;
@@ -194,25 +220,36 @@
             var safeEmail = escapeHtml(cert.email || '-');
             var safeUsage = escapeHtml(cert.cert_usage);
             var safeId = escapeHtml(cert.identifier);
+            // The status is the one status pill; the usage beside it stays a
+            // square tag (#1511, P68): they had the same shape.
+            var statusPill = cert.revoked
+                ? CertMate.statusBadge('danger', 'fa-ban', 'Revoked')
+                : CertMate.statusBadge('success', 'fa-check-circle', 'Active');
 
-            // Whole row opens the detail modal (role=button + keyboard); the
-            // action buttons stopPropagation so they don't also open it.
-            return '<tr data-cc-id="' + safeId + '" role="button" tabindex="0" aria-label="View details for ' + safeCN + '" class="' + healthClass + ' cursor-pointer hover:bg-blue-50/40 dark:hover:bg-blue-900/10 transition-colors focus:outline-none focus:ring-2 focus:ring-inset focus:ring-primary">' +
-                '<td class="px-6 py-4 text-sm font-medium text-foreground cm-mono">' + safeCN + '</td>' +
-                '<td class="px-6 py-4 text-sm text-muted hidden md:table-cell">' + safeEmail + '</td>' +
-                '<td class="px-6 py-4 text-sm hidden lg:table-cell"><span class="px-2 py-1 bg-info-surface text-info-strong rounded text-xs font-medium">' + safeUsage + '</span></td>' +
-                '<td class="px-6 py-4 text-sm text-muted hidden lg:table-cell">' + CertMate.formatDate(createdDate) + '</td>' +
-                '<td class="px-6 py-4 text-sm ' + (isExpiringSoon ? 'text-danger-fg font-semibold' : 'text-muted') + '">' + CertMate.formatDate(expiresDate) + '</td>' +
-                '<td class="px-6 py-4 text-sm">' +
-                    (cert.revoked
-                        ? '<span class="px-2 py-1 bg-danger-surface text-danger-strong rounded text-xs font-medium">Revoked</span>'
-                        : '<span class="px-2 py-1 bg-success-surface text-success-strong rounded text-xs font-medium">Active</span>') +
+            // A native row, so a screen reader walks the list as a table (P13):
+            // the name is the button that opens the detail dialog, and a click
+            // anywhere else on the row opens it too, for the mouse. The action
+            // buttons stopPropagation so they don't also open it.
+            //
+            // Below md the row is the name and the expiry, with the status
+            // under the name: Status and Actions were past the right edge of
+            // a phone, in a scroll box that shows no scrollbar (P10). Renew
+            // and Revoke are in the detail dialog the name opens.
+            return '<tr data-cc-id="' + safeId + '" class="' + healthClass + ' cursor-pointer hover:bg-blue-50/40 dark:hover:bg-blue-900/10 transition-colors">' +
+                '<td class="px-4 md:px-6 py-4 text-sm font-medium text-foreground cm-mono">' +
+                    '<button type="button" data-cc-action="view" data-id="' + safeId + '" class="text-left break-all md:break-normal hover:underline" aria-label="View details for ' + safeCN + '">' + safeCN + '</button>' +
+                    '<div class="md:hidden mt-2 font-sans">' + statusPill + '</div>' +
                 '</td>' +
-                '<td class="px-6 py-4 text-sm text-right">' +
+                '<td class="px-6 py-4 text-sm text-muted hidden md:table-cell">' + safeEmail + '</td>' +
+                '<td class="px-6 py-4 text-sm hidden lg:table-cell"><span class="px-2 py-1 bg-info-surface text-info-strong rounded text-xs font-medium whitespace-nowrap">' + safeUsage + '</span></td>' +
+                '<td class="px-6 py-4 text-sm text-muted hidden lg:table-cell whitespace-nowrap">' + CertMate.formatDate(createdDate) + '</td>' +
+                '<td class="px-4 md:px-6 py-4 text-sm whitespace-nowrap ' + (isExpiringSoon ? 'text-warning-fg font-semibold' : 'text-muted') + '">' + CertMate.formatDate(expiresDate) + '</td>' +
+                '<td class="px-6 py-4 text-sm hidden md:table-cell">' + statusPill + '</td>' +
+                '<td class="px-6 py-4 text-sm text-right hidden md:table-cell">' +
                     '<div class="flex items-center justify-end gap-1">' +
-                        '<button type="button" data-cc-action="details" data-id="' + safeId + '" class="p-1.5 text-gray-400 hover:text-blue-600 dark:hover:text-blue-400 rounded hover:bg-hover" title="Details"><i class="fas fa-eye"></i></button>' +
-                        (!cert.revoked ? '<button type="button" data-cc-action="revoke" data-id="' + safeId + '" class="p-1.5 text-gray-400 hover:text-red-600 dark:hover:text-red-400 rounded hover:bg-hover" title="Revoke"><i class="fas fa-ban"></i></button>' : '') +
-                        '<button type="button" data-cc-action="renew" data-id="' + safeId + '" class="p-1.5 text-gray-400 hover:text-green-600 dark:hover:text-green-400 rounded hover:bg-hover" title="Renew"><i class="fas fa-sync"></i></button>' +
+                        '<button type="button" data-cc-action="details" data-id="' + safeId + '" class="p-1.5 text-muted hover:text-blue-600 dark:hover:text-blue-400 rounded hover:bg-hover" title="Details" aria-label="Details ' + safeCN + '"><i class="fas fa-eye" aria-hidden="true"></i></button>' +
+                        (!cert.revoked ? '<button type="button" data-cc-action="revoke" data-id="' + safeId + '" class="p-1.5 text-muted hover:text-red-600 dark:hover:text-red-400 rounded hover:bg-hover" title="Revoke" aria-label="Revoke ' + safeCN + '"><i class="fas fa-ban" aria-hidden="true"></i></button>' : '') +
+                        '<button type="button" data-cc-action="renew" data-id="' + safeId + '" class="p-1.5 text-muted hover:text-green-600 dark:hover:text-green-400 rounded hover:bg-hover" title="Renew" aria-label="Renew ' + safeCN + '"><i class="fas fa-sync-alt" aria-hidden="true"></i></button>' +
                     '</div>' +
                 '</td>' +
             '</tr>';
@@ -223,6 +260,7 @@
                 e.stopPropagation();  // don't also trigger the row-open handler
                 var id = btn.dataset.id;
                 switch (btn.dataset.ccAction) {
+                    case 'view':
                     case 'details': ccShowCertDetails(id); break;
                     case 'revoke': ccRevokeCert(id); break;
                     case 'renew': ccRenewCert(id); break;
@@ -232,9 +270,6 @@
 
         tbody.querySelectorAll('tr[data-cc-id]').forEach(function(tr) {
             tr.addEventListener('click', function() { ccShowCertDetails(tr.dataset.ccId); });
-            tr.addEventListener('keydown', function(e) {
-                if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); ccShowCertDetails(tr.dataset.ccId); }
-            });
         });
     }
 
@@ -327,6 +362,14 @@
             generate_key: document.getElementById('generateKey').checked,
             notes: document.getElementById('notes').value
         };
+        // "rsa:3072", "ecdsa:secp384r1", or "" for the settings' default (#1421).
+        var shape = (document.getElementById('clientKeyShape') || {}).value || '';
+        if (data.generate_key && shape) {
+            var parts = shape.split(':');
+            data.key_type = parts[0];
+            if (parts[0] === 'rsa') { data.key_size = parseInt(parts[1], 10); }
+            else { data.elliptic_curve = parts[1]; }
+        }
         if (!data.generate_key) {
             data.csr = (document.getElementById('csrPem').value || '').trim();
             if (!data.csr) {
@@ -335,21 +378,42 @@
             }
         }
 
+        // Mirror the server dashboard's create flow: lock the submit button so
+        // a double-click can't fire two issuances, close the shared creation
+        // drawer on success, and surface the real reason from the API's
+        // { error, message } envelope instead of a fixed "Error creating"
+        // string that hid what went wrong.
+        var form = e.target;
+        var submitBtn = e.submitter || form.querySelector('button[type="submit"]');
+        var submitBtnHtml = submitBtn ? submitBtn.innerHTML : null;
+        if (submitBtn) {
+            submitBtn.disabled = true;
+            submitBtn.innerHTML = '<i aria-hidden="true" class="fas fa-spinner fa-spin mr-2"></i>Creating...';
+        }
+
         fetch('/api/client-certs/create', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify(data)
         }).then(function(response) {
-            if (response.ok) {
-                CertMate.toast('Client certificate created!', 'success');
-                document.getElementById('createClientCertForm').reset();
-                ccLoadCertificates();
-                ccLoadStatistics();
-            } else {
-                CertMate.toast('Error creating certificate', 'error');
-            }
+            return response.json().catch(function() { return {}; }).then(function(body) {
+                if (response.ok) {
+                    CertMate.toast('Client certificate created!', 'success');
+                    form.reset();
+                    if (typeof window.closeCertDrawer === 'function') window.closeCertDrawer();
+                    ccLoadCertificates();
+                    ccLoadStatistics();
+                } else {
+                    CertMate.toast(body.error || body.message || 'Error creating certificate', 'error');
+                }
+            });
         }).catch(function() {
             CertMate.toast('Error creating certificate', 'error');
+        }).finally(function() {
+            if (submitBtn) {
+                submitBtn.disabled = false;
+                if (submitBtnHtml !== null) submitBtn.innerHTML = submitBtnHtml;
+            }
         });
     }
 
@@ -443,6 +507,60 @@
     window.ccSetUsageFilter = ccSetUsageFilter;
     window.ccRefresh = ccRefresh;
 
+    // Command-palette jump-and-flash: locate a client cert by common name,
+    // clear any filter that would hide it, page to it, and pulse the row. The
+    // client-side mirror of dashboard.js flashCertRow. The palette passes the
+    // common name, but rows key on the identifier, so map one to the other.
+    // Returns false when no such cert is loaded, so the caller can fall back.
+    window.flashClientCertRow = function (cn) {
+        if (!cn) return false;
+        var cert = certificatesData.find(function (c) { return c.common_name === cn; });
+        if (!cert) return false;
+        // Show everything so the target can't be filtered out, and keep the chips in sync.
+        ccCurrentStatus = '';
+        ccCurrentUsage = '';
+        ccPressChips();
+        var ordered = ccApplySort(certificatesData.slice());
+        var index = ordered.findIndex(function (c) { return c.identifier === cert.identifier; });
+        if (index !== -1) ccPage = Math.floor(index / ccPageSize) + 1;
+        ccRenderCertificates();
+        var row = null;
+        var rows = document.querySelectorAll('#certTableBody tr[data-cc-id]');
+        for (var i = 0; i < rows.length; i++) {
+            if (rows[i].getAttribute('data-cc-id') === cert.identifier) { row = rows[i]; break; }
+        }
+        if (!row || row.offsetParent === null) return false;
+        row.scrollIntoView({ behavior: 'smooth', block: 'center' });
+        row.classList.remove('cmd-flash');
+        void row.offsetWidth;            // reflow so the pulse restarts on repeat jumps
+        row.classList.add('cmd-flash');
+        setTimeout(function () { row.classList.remove('cmd-flash'); }, 1900);
+        return true;
+    };
+
+    // The serial as openssl and a CRL print it: upper-case hex, two digits a
+    // byte. The API stores it in decimal, and the decimal could not be matched
+    // against `openssl x509 -serial` without converting it by hand (P71).
+    // A value that is not a decimal integer is shown as it is.
+    function serialHex(serial) {
+        var text = String(serial == null ? '' : serial).trim();
+        if (!/^\d+$/.test(text) || typeof BigInt !== 'function') return text;
+        var hex = BigInt(text).toString(16).toUpperCase();
+        return hex.length % 2 ? '0' + hex : hex;
+    }
+
+    function serialRow(serial) {
+        var hex = serialHex(serial);
+        if (!hex) return '';
+        return '<div class="flex items-start justify-between gap-4 py-2.5">' +
+            '<dt class="text-sm text-muted flex-shrink-0" title="Hexadecimal, as openssl and the CRL print it">Serial</dt>' +
+            '<dd class="flex items-start gap-1 min-w-0 text-right">' +
+                '<span id="ccSerial" class="text-xs font-mono font-medium text-foreground break-all">' + escapeHtml(hex) + '</span>' +
+                '<button type="button"' + CertMate.does('click', 'ccCopySerial') + 'class="flex-shrink-0 -my-1 inline-flex items-center justify-center min-w-6 min-h-6 rounded text-muted hover:text-foreground hover:bg-hover" ' +
+                    'aria-label="Copy serial number" title="Copy serial number"><i class="fas fa-copy text-xs" aria-hidden="true"></i></button>' +
+            '</dd></div>';
+    }
+
     function ccShowCertDetails(id) {
         var cert = certificatesData.find(function(c) { return c.identifier === id; });
         if (!cert) return;
@@ -467,7 +585,7 @@
         document.getElementById('modalContent').innerHTML =
             // Status banner — status + expiry date integrated (mirrors the server modal)
             '<div class="flex items-center gap-3 p-4 rounded-lg ' + bannerBg + ' mb-4">' +
-                '<i class="fas ' + bannerIcon + ' text-2xl ' + bannerFg + ' flex-shrink-0"></i>' +
+                '<i aria-hidden="true" class="fas ' + bannerIcon + ' text-2xl ' + bannerFg + ' flex-shrink-0"></i>' +
                 '<div class="min-w-0">' +
                     '<div class="text-lg font-semibold ' + bannerFg + '">' + statusLabel + '</div>' +
                     '<div class="text-sm ' + bannerFg + ' opacity-80">' + (expired ? 'Expired ' : 'Expires ') + CertMate.formatDate(expiresDate) + '</div>' +
@@ -478,15 +596,24 @@
                 row('Email', cert.email || 'N/A') +
                 row('Organization', cert.organization) +
                 row('Usage', cert.cert_usage) +
-                row('Serial', cert.serial_number, true) +
+                serialRow(cert.serial_number) +
                 row('Created', CertMate.formatDateTime(cert.created_at)) +
                 row('Identifier', cert.identifier, true) +
             '</dl>';
 
         var titleEl = document.getElementById('certModalTitle');
         if (titleEl) titleEl.textContent = cert.common_name || 'Certificate Details';
-        document.getElementById('certModal').classList.remove('hidden');
-        if (CertMate.lockScroll) CertMate.lockScroll();
+        var revokeEl = document.getElementById('certModalRevoke');
+        if (revokeEl) revokeEl.classList.toggle('hidden', !!cert.revoked);
+        var modal = document.getElementById('certModal');
+        var opening = modal.classList.contains('hidden');
+        if (opening) certModalOpener = document.activeElement;
+        modal.classList.remove('hidden');
+        if (opening && CertMate.lockScroll) CertMate.lockScroll();
+        // The dialog takes focus: it used to stay on the row behind it, so the
+        // next Tabs reached that row's buttons under the overlay (P14).
+        var closeBtn = modal.querySelector('button[data-click="closeCertModal"]');
+        if (closeBtn) closeBtn.focus();
     }
 
     // Global functions referenced by onclick in the partial HTML
@@ -495,8 +622,14 @@
         if (modal.classList.contains('hidden')) return;  // already closed — don't double-unlock
         modal.classList.add('hidden');
         if (CertMate.unlockScroll) CertMate.unlockScroll();
+        var opener = certModalOpener;
+        certModalOpener = null;
+        if (opener && opener.isConnected && typeof opener.focus === 'function') opener.focus();
     };
     document.addEventListener('keydown', function(e) {
+        // A question asked from the dialog (Revoke) owns the Escape that
+        // dismisses it; the dialog under it stays open.
+        if (document.querySelector('[data-cm-overlay]')) return;
         if (e.key === 'Escape' && !document.getElementById('certModal').classList.contains('hidden')) {
             window.closeCertModal();
         }
@@ -531,7 +664,10 @@
             .catch(function() { CertMate.toast('Download failed', 'error'); });
     };
 
-    function ccRevokeCert(id) {
+    // `done` runs after a revoke or renew the server accepted: the detail
+    // dialog passes its own close, so it does not stay open on a certificate
+    // it no longer describes.
+    function ccRevokeCert(id, done) {
         CertMate.confirm('Are you sure you want to revoke this certificate?', 'Revoke Certificate').then(function(confirmed) {
             if (!confirmed) return;
             fetch('/api/client-certs/' + id + '/revoke', {
@@ -539,31 +675,41 @@
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({ reason: 'User requested' })
             }).then(function(response) {
-                if (response.ok) {
-                    CertMate.toast('Certificate revoked', 'success');
-                    ccLoadCertificates();
-                    ccLoadStatistics();
-                } else {
-                    CertMate.toast('Error revoking certificate', 'error');
-                }
+                return response.json().catch(function() { return {}; }).then(function(body) {
+                    if (response.ok) {
+                        // A server that reads a CRL it has already fetched does not
+                        // know yet (P45): say so, with the CRL to fetch.
+                        CertMate.toast('Certificate revoked. A server that checks the CRL accepts it '
+                            + 'until it fetches the CRL again.', 'success', null,
+                            { link: { href: '/api/crl/download/pem', text: 'Download the CRL (PEM)' } });
+                        if (done) done();
+                        ccLoadCertificates();
+                        ccLoadStatistics();
+                    } else {
+                        CertMate.toast(body.error || body.message || 'Error revoking certificate', 'error');
+                    }
+                });
             }).catch(function() {
                 CertMate.toast('Error revoking certificate', 'error');
             });
         });
     }
 
-    function ccRenewCert(id) {
+    function ccRenewCert(id, done) {
         fetch('/api/client-certs/' + id + '/renew', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' }
         }).then(function(response) {
-            if (response.ok) {
-                CertMate.toast('Certificate renewed!', 'success');
-                ccLoadCertificates();
-                ccLoadStatistics();
-            } else {
-                CertMate.toast('Error renewing certificate', 'error');
-            }
+            return response.json().catch(function() { return {}; }).then(function(body) {
+                if (response.ok) {
+                    CertMate.toast('Certificate renewed!', 'success');
+                    if (done) done();
+                    ccLoadCertificates();
+                    ccLoadStatistics();
+                } else {
+                    CertMate.toast(body.error || body.message || 'Error renewing certificate', 'error');
+                }
+            });
         }).catch(function() {
             CertMate.toast('Error renewing certificate', 'error');
         });
@@ -572,6 +718,8 @@
     // "Generate the key for me" hides the field for a CSR; unticking it shows it.
     window.ccToggleCsrBlock = function (generateKey) {
         document.getElementById('csrBlock').classList.toggle('hidden', generateKey);
+        var keyShape = document.getElementById('keyShapeBlock');
+        if (keyShape) { keyShape.classList.toggle('hidden', !generateKey); }
     };
 
     // What the page's controls may ask for by name (`data-click`, `data-change`,
@@ -581,6 +729,21 @@
         'ccToggleCsrBlock', 'closeCertModal', 'downloadCertFile'
     ]);
     CertMate.actions({
+        // The detail dialog's own Renew and Revoke, for the certificate it shows.
+        ccRenewShownCert: function () {
+            if (currentCertId) ccRenewCert(currentCertId, window.closeCertModal);
+        },
+        ccRevokeShownCert: function () {
+            if (currentCertId) ccRevokeCert(currentCertId, window.closeCertModal);
+        },
+        ccCopySerial: function () {
+            var node = document.getElementById('ccSerial');
+            if (!node) return;
+            CertMate.copyText(node.textContent).then(function (ok) {
+                CertMate.toast(ok ? 'Serial number copied' : 'Could not copy: the browser blocked the clipboard',
+                    ok ? 'success' : 'error');
+            });
+        },
         ccChangePageSize: function (select) {
             var size = Number(select.value);
             if ([25, 50, 100].indexOf(size) === -1) return;

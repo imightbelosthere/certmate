@@ -1,6 +1,21 @@
 import os
 from flask import request, render_template, redirect, url_for, send_from_directory
 
+from ..core.client_certificates import default_client_organization
+
+
+def _check_is_on(managers, name):
+    """Whether the inventory check *name* (a manager with get_config) is enabled."""
+    manager = managers.get(name)
+    return bool(manager is not None and manager.get_config().get('enabled'))
+
+
+def _pfx_password_set(managers):
+    """Whether a PFX password is saved, by the test the client .pfx download applies."""
+    settings_manager = managers.get('settings')
+    settings = settings_manager.load_settings() if settings_manager else {}
+    return bool(((settings or {}).get('pfx_password') or '').strip())
+
 
 def register_ui_routes(app, managers, require_web_auth, auth_manager):
     """Register UI-related routes"""
@@ -28,7 +43,16 @@ def register_ui_routes(app, managers, require_web_auth, auth_manager):
         # template can render the logout button server-side.
         request.current_user = user_info
 
-        return render_template('index.html')
+        # The client-certificate form starts from the deployment's organisation.
+        # It was the literal "CertMate" in the markup, and the form always sends
+        # the field, so CERTMATE_CLIENT_CERT_DEFAULT_ORGANIZATION could never
+        # reach a certificate created from the UI.
+        #
+        # Whether the client .pfx can be made, read as the download reads it:
+        # the button looked available and refused only after the click (P49).
+        return render_template(
+            'index.html', client_cert_default_organization=default_client_organization(),
+            pfx_password_set=_pfx_password_set(managers))
 
     @app.route('/certificates')
     def certificates_page():
@@ -44,7 +68,11 @@ def register_ui_routes(app, managers, require_web_auth, auth_manager):
     @auth_manager.require_role('admin')
     def settings_page():
         """Settings page"""
-        return render_template('settings.html')
+        # The backup section offers a complete, restorable backup only when
+        # it is encrypted at rest (decided 2026-11-17).
+        from ..core.file_operations import backup_passphrase_configured
+        return render_template('settings.html',
+                               backup_passphrase_configured=backup_passphrase_configured())
 
     @app.route('/audit')
     def audit_page():
@@ -79,8 +107,17 @@ def register_ui_routes(app, managers, require_web_auth, auth_manager):
     @app.route('/inventory')
     @auth_manager.require_role('viewer')
     def inventory_page():
-        """Certificate inventory page — issued + discovered certificates."""
-        return render_template('inventory.html')
+        """Certificate inventory page — issued + discovered certificates.
+
+        Whether the two domain checks are on is decided here, so a check that
+        is off is one line from the first paint: drawn as an empty card, the
+        two pushed the certificate list below the fold, and collapsed from
+        script they would have moved it after the page appeared.
+        """
+        return render_template(
+            'inventory.html',
+            registrations_on=_check_is_on(managers, 'domain_registration'),
+            health_on=_check_is_on(managers, 'domain_health'))
 
     @app.route('/inventory/crypto-report')
     @auth_manager.require_role('viewer')

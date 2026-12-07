@@ -20,17 +20,18 @@ import uuid
 
 import pytest
 
-from tests.e2e_support import TEST_EMAIL, assert_staging_issuer
+from tests.e2e_support import TEST_EMAIL, assert_staging_issuer, issue_or_skip
 
 pytestmark = [pytest.mark.e2e, pytest.mark.slow]
 
 BASE_DOMAIN = os.environ.get('CERTMATE_TEST_DOMAIN', 'gpfree.org')
 TEST_DOMAIN = f'wait-e2e-{uuid.uuid4().hex[:8]}.{BASE_DOMAIN}'
 ACCOUNT_ID = 'wait-e2e'
-ISSUE_DAY_WAIT = 40
-TODAYS_WAIT = 47
-# Long enough for Cloudflare: at 11 s staging once found no TXT record yet.
+# At 11 s staging once found no TXT record yet, and at 40 s once, in the
+# release gate of 2026-12-01.
 # Only the issuance pays it; staging reuses the authorization at renewal.
+ISSUE_DAY_WAIT = 120
+TODAYS_WAIT = 127
 
 
 @pytest.fixture(scope='module')
@@ -93,7 +94,8 @@ def _replayed_wait(manager):
 
 def test_01_issue_with_the_issue_day_wait(instance):
     manager = instance['certificates']
-    result = manager.create_certificate(
+    result = issue_or_skip(
+        manager.create_certificate,
         TEST_DOMAIN, TEST_EMAIL, 'cloudflare', account_id=ACCOUNT_ID,
         ca_provider='letsencrypt_staging')
     assert result, result
@@ -110,7 +112,7 @@ def test_02_a_renewal_waits_what_settings_say_today(instance):
     assert settings_manager.save_settings(settings, 'wait-e2e') is not False
 
     manager = instance['certificates']
-    manager.renew_certificate(TEST_DOMAIN, force=True)
+    issue_or_skip(manager.renew_certificate, TEST_DOMAIN, force=True)
 
     assert _run_wait(manager) == TODAYS_WAIT, (
         f'the renewal ran with {_run_wait(manager)} s, the value baked in on '

@@ -1,6 +1,6 @@
 # CertMate Dokumentation
 
-<!-- CERTMATE-TRANSLATED-FROM bc6b854a04bbb77b -->
+<!-- CERTMATE-TRANSLATED-FROM 01be8ecc91d86434 -->
 
 Willkommen in der CertMate-Dokumentation. Dieser Ordner enthält umfassende Anleitungen zu allen Funktionen.
 
@@ -28,8 +28,10 @@ Willkommen in der CertMate-Dokumentation. Dieser Ordner enthält umfassende Anle
 - **[Zertifikats-Discovery & Inventar](../discovery-inventory.md)** — Probe-/CT-Log-Discovery, Inventar, Adopt, Krypto-Readiness *(auf Englisch)*
 - **[Deploy-Hooks](./deploy-hooks.md)** — Hooks nach der Ausstellung: Konfiguration, Test, Redaktion der Ausgabe, Wartungsfenster
 - **[CSR-only-Zertifikate](../csr-only-certificates.md)** — Ausstellung und Erneuerung, wenn der private Schlüssel auf dem Gerät bleibt *(auf Englisch)*
+- **[ACME-Server](../acme-server.md)**: Zertifikate für interne Namen und IPv4-Adressen an certbot, lego, acme.sh und cert-manager, von einer eigenen Root von CertMate *(auf Englisch)*
 - **[Webhooks](../webhooks.md)** — generische Webhooks: Payload-Templates, Authentifizierung, Signaturprüfung *(auf Englisch)*
 - **[Compliance](./compliance.md)** — Audit-Kette, Akteur-Attribution, NIS2-/eIDAS-Posture
+- **[Post-Quanten-Kryptografie](../post-quantum.md)**: was CertMate heute mit Post-Quanten-Schlüsselaustausch, Zertifikaten und Inventar tut und was nicht *(auf Englisch)*
 - **[Backups und Wiederherstellung](../backup.md)** — die zwei Archivarten, externe Kopien, Wiederherstellung, verlorenes Admin-Passwort *(auf Englisch)*
 - **[Deployment-Probes](./probes.md)** — Prüfen, ob ein erneuertes Zertifikat tatsächlich ausgeliefert wird
 - **[Single Sign-on (OIDC)](../sso.md)** — Anmeldung über OpenID Connect, Rollenzuordnung, Provisionierung *(auf Englisch)*
@@ -261,7 +263,7 @@ CertMate steht unter der MIT-Lizenz. Siehe die LICENSE-Datei im Repository.
 
 ---
 
-**Aktuelle Version**: 2.50.1
+**Aktuelle Version**: 2.63.0
 
 <div align="center">
 

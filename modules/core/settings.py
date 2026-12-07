@@ -3,7 +3,9 @@ Settings management module for CertMate
 Handles loading/saving settings, migrations, and configuration management
 """
 
+import contextlib
 import copy
+import hashlib
 import os
 import re
 import secrets
@@ -14,10 +16,11 @@ from pathlib import Path
 
 from modules import __version__ as _CERTMATE_VERSION
 from .constants import SETTINGS_SCHEMA_VERSION, iter_cert_domain_dirs
+from . import managed_configuration
 from .domain_entries import normalize_domains, normalize_entry
 from .file_operations import FileOperations, _backup_passphrase
 from .utils import (
-    generate_secure_token, validate_email, validate_api_token, validate_domain,
+    generate_secure_token, validate_email, validate_api_token, validate_certificate_name,
     validate_key_options,
 )
 
@@ -82,6 +85,10 @@ PUBLIC_SETTINGS_WRITABLE_KEYS = frozenset({
     'default_key_type',
     'default_key_size',
     'default_elliptic_curve',
+    # The same three for the keys CertMate generates for client certificates (#1421).
+    'client_cert_key_type',
+    'client_cert_key_size',
+    'client_cert_elliptic_curve',
     # Password used to encrypt the on-disk Windows .pfx export (issue #230).
     # Empty/unset disables the export. Masked on GET and preserved on POST by
     # the generic secret machinery (name matches the secret regex).
@@ -115,6 +122,10 @@ SETTINGS_REJECT_KEYS = frozenset({
     # via the dedicated /api/auth/oidc/settings endpoint with its own
     # validation + audit. Bulk POST would skip both.
     'oidc',
+    # The ACME server (#476): its EAB keys are the right to enrol, so they
+    # are granted through the ACME admin endpoint, with its audit, and never
+    # as a side effect of saving the settings page.
+    'acme_server',
 })
 
 
@@ -155,6 +166,10 @@ _NON_SECRET_KEY_NAMES = frozenset({
     'default_key_type',
     'default_key_size',
     'default_elliptic_curve',
+    # "key" in the name, and still not a secret: 'rsa', 2048, 'secp384r1' (#1421).
+    'client_cert_key_type',
+    'client_cert_key_size',
+    'client_cert_elliptic_curve',
 })
 
 
@@ -183,6 +198,27 @@ class BearerTokenUnusableError(SettingsUnreadableError):
     is the one outcome that must never happen — see the raise sites below.
     """
 
+
+
+def _is_secret_account_field(provider: str, name: str) -> bool:
+    """Whether the settings API masks ``name`` in an account of ``provider``: the generic words, and the provider's own."""
+    return _is_secret_key(name) or name in _PROVIDER_SPECIFIC_SECRET_FIELDS.get(provider, frozenset())
+
+
+def _managed_known_providers() -> dict:
+    """The provider names a configuration file may declare: the ones CertMate can issue with."""
+    from .ca_manager import CAManager
+    from .dns_providers import DNSManager
+    return {'dns_providers': set(DNSManager.SUPPORTED_PROVIDERS),
+            'ca_providers': set(CAManager(None).ca_providers)}
+
+
+class ManagedConfigurationUnusable(SettingsUnreadableError):
+    """CERTMATE_CONFIG_FILE names a file that cannot be used (#1317).
+
+    Subclasses SettingsUnreadableError so the process stops with one line
+    instead of starting with a part of the configuration the operator declared.
+    """
 
 
 def _is_secret_key(name: str) -> bool:
@@ -574,6 +610,27 @@ _DEEP_MERGE_SETTINGS_KEYS = frozenset({
 })
 
 
+def _invalid_key_defaults(settings, prefix):
+    """The error for a `<prefix>key_type/key_size/elliptic_curve` triple that does not
+    validate, or '' when it does or is absent.
+
+    Save-time validation only checks the active branch (RSA: key_size; ECDSA:
+    elliptic_curve). The unused field on the inactive branch may keep its default, so
+    toggling RSA and ECDSA in the UI does not require wiping both on every switch.
+    """
+    key_type = settings.get(f'{prefix}key_type')
+    key_size = settings.get(f'{prefix}key_size')
+    elliptic_curve = settings.get(f'{prefix}elliptic_curve')
+    if key_type is None and key_size is None and elliptic_curve is None:
+        return ''
+    if key_type == 'rsa':
+        elliptic_curve = None
+    elif key_type == 'ecdsa':
+        key_size = None
+    is_valid, err = validate_key_options(key_type, key_size, elliptic_curve)
+    return '' if is_valid else err
+
+
 def _deep_merge_dict(base, overlay):
     """Return a copy of ``base`` with ``overlay`` merged on top, recursing
     into nested dicts. Lists and scalars in ``overlay`` replace those in
@@ -650,6 +707,186 @@ def _fold_legacy_ca_write(existing_ca, incoming_ca, default_ca_accounts):
         for key, value in legacy.items():
             folded[key] = value
             del config[key]
+
+
+# The keys a DNS provider kept at its top level before it had `accounts`.
+_DNS_FLAT_CREDENTIAL_KEYS = {
+    'cloudflare': ['api_token'],
+    'route53': ['access_key_id', 'secret_access_key', 'region',
+                'auth_mode', 'assume_role_arn'],
+    'azure': ['subscription_id', 'resource_group', 'tenant_id', 'client_id', 'client_secret'],
+    'google': ['project_id', 'service_account_key'],
+    'powerdns': ['api_url', 'api_key'],
+    'digitalocean': ['api_token'],
+    'linode': ['api_key'],
+    'gandi': ['api_token'],
+    'ovh': ['endpoint', 'application_key', 'application_secret', 'consumer_key'],
+    'namecheap': ['username', 'api_key'],
+    'rfc2136': ['nameserver', 'tsig_key', 'tsig_secret', 'api_key'],
+    'vultr': ['api_key'],
+    'hetzner': ['api_token'],
+    'hetzner-cloud': ['api_token'],
+    'porkbun': ['api_key', 'secret_key'],
+    'godaddy': ['api_key', 'secret'],
+    'he-ddns': ['username', 'password'],
+    'arvancloud': ['api_key'],
+    'infomaniak': ['api_token'],
+    'acme-dns': ['api_url', 'username', 'password', 'subdomain'],
+    'duckdns': ['api_token'],
+    'edgedns': ['client_token', 'client_secret', 'access_token', 'host'],
+    'custom-script': ['auth_hook', 'cleanup_hook']
+}
+_DNS_FLAT_FALLBACK_KEYS = ['api_token', 'api_key', 'username']
+
+# What the migration wrote into the "default" account it made, and the
+# values a form fills in by itself for Route53 (the first-run region, the
+# settings page's mode select): on their own they are not a credential.
+_DNS_PLACEHOLDER_DESCRIPTION = 'Migrated from single-account configuration'
+_DNS_LABELS = frozenset({'name', 'description'})
+_DNS_SCAFFOLD_VALUES = {'region': 'us-east-1', 'auth_mode': 'access_keys'}
+_STALE_FLAT_DNS_WARNED: set[str] = set()
+
+
+def _holds_nothing(config):
+    """True when *config* has no value of its own: labels, empty strings and
+    the first-run settings' Route53 region do not count."""
+    return not any(
+        value for key, value in config.items()
+        if key not in _DNS_LABELS and _DNS_SCAFFOLD_VALUES.get(key) != value)
+
+
+def _default_dns_account_name(provider):
+    return f'Default {provider.title()} Account'
+
+
+def _fold_flat_dns_credentials(provider, config):
+    """Move credentials left beside `accounts` into the "default" account.
+
+    The settings page wrote its single token field flat beside `accounts`,
+    and the lookup issuance uses reads `accounts` only, so the token was
+    saved and never used. Moved once: the keys leave the top level. An
+    account "default" that has a value of its own is never overwritten; the
+    flat keys then stay where they are, unread, and are logged once.
+    """
+    keys = _DNS_FLAT_CREDENTIAL_KEYS.get(provider, _DNS_FLAT_FALLBACK_KEYS)
+    flat = {key: config[key] for key in keys if key in config}
+    if _holds_nothing(flat):
+        return False
+    accounts = config['accounts']
+    default = accounts.get('default')
+    if isinstance(default, dict) and not _holds_nothing(default):
+        if provider not in _STALE_FLAT_DNS_WARNED:
+            _STALE_FLAT_DNS_WARNED.add(provider)
+            logger.warning(
+                "DNS provider %r has credentials beside its accounts that nothing "
+                "reads; its account 'default' has its own and is left as it is",
+                provider)
+        return False
+    folded = dict(default) if isinstance(default, dict) else {}
+    folded.setdefault('name', _default_dns_account_name(provider))
+    folded.update(flat)
+    accounts['default'] = folded
+    for key in flat:
+        del config[key]
+    logger.info("DNS provider %r: moved the credentials saved beside its accounts "
+                "into its account 'default', which issuance reads", provider)
+    return True
+
+
+def _drop_dns_placeholder(provider, config, default_accounts):
+    """Remove the empty "default" account an earlier migration made."""
+    default = config['accounts'].get('default')
+    if not (isinstance(default, dict) and _holds_nothing(default)
+            and default.get('description') == _DNS_PLACEHOLDER_DESCRIPTION):
+        return False
+    del config['accounts']['default']
+    if default_accounts.get(provider) == 'default':
+        del default_accounts[provider]
+    return True
+
+
+def _name_the_default_dns_account(provider, config, default_accounts):
+    """An account "default" written with its credentials only (the setup
+    wizard, the settings page) gets the name and the default slot the
+    placeholder used to give it."""
+    default = config['accounts'].get('default')
+    if not isinstance(default, dict) or _holds_nothing(default):
+        return
+    if 'name' in default and provider in default_accounts:
+        return
+    default.setdefault('name', _default_dns_account_name(provider))
+    default_accounts.setdefault(provider, 'default')
+    logger.info("DNS provider %r: its account 'default' had no name or the provider "
+                "no default account; named it %r, default account %r",
+                provider, default['name'], default_accounts[provider])
+
+
+def _fold_legacy_dns_write(existing_dns, incoming_dns, default_accounts):
+    """Move flat credentials of a settings write into the account they address.
+
+    The DNS twin of _fold_legacy_ca_write. A client that writes the flat
+    shape (an API script, a settings page loaded before this change) onto a
+    provider that has accounts means the account issuance uses by default.
+    Merged beside `accounts`, the write was answered "saved" and never read.
+    Unlike the fold at load, this one overwrites: the write is what the
+    caller asks for now.
+    """
+    if not isinstance(incoming_dns, dict):
+        return
+    for provider, config in incoming_dns.items():
+        if not isinstance(config, dict):
+            continue
+        keys = _DNS_FLAT_CREDENTIAL_KEYS.get(provider, _DNS_FLAT_FALLBACK_KEYS)
+        flat = [key for key in keys if key in config]
+        current = (existing_dns or {}).get(provider)
+        known = current.get('accounts') if isinstance(current, dict) else None
+        if not flat or not (isinstance(known, dict) or isinstance(config.get('accounts'), dict)):
+            continue
+        if _holds_nothing({key: config[key] for key in flat}):
+            # Route53's form defaults with no key typed: nothing to apply, and
+            # folded in they would make an account with no credential.
+            for key in flat:
+                del config[key]
+            continue
+        accounts = {**(known or {}), **(config.get('accounts') or {})}
+        target = (default_accounts or {}).get(provider)
+        if target not in accounts:
+            target = 'default'
+        logger.info("Settings write for DNS provider %r used the flat shape; "
+                    "applying it to account %r", provider, target)
+        folded = config.setdefault('accounts', {}).setdefault(target, {})
+        for key in flat:
+            folded[key] = config.pop(key)
+
+
+def _tidy_dns_accounts(settings):
+    """Bring every provider with `accounts` to the shape issuance reads.
+
+    Runs at every load and changes something only once: each step removes
+    the condition that triggers it.
+    """
+    dns_providers = settings.get('dns_providers')
+    if not isinstance(dns_providers, dict):
+        return
+    default_accounts = settings.get('default_accounts')
+    if not isinstance(default_accounts, dict):
+        default_accounts = {}
+    dropped = []
+    for provider, config in list(dns_providers.items()):
+        if isinstance(config, dict) and isinstance(config.get('accounts'), dict):
+            _fold_flat_dns_credentials(provider, config)
+            if _drop_dns_placeholder(provider, config, default_accounts):
+                dropped.append(provider)
+            _name_the_default_dns_account(provider, config, default_accounts)
+            if config == {'accounts': {}}:
+                config.clear()
+        if config == {}:
+            del dns_providers[provider]
+    if dropped:
+        logger.info("Removed the empty DNS account 'default' an earlier version made "
+                    "for %d provider(s): %r", len(dropped), sorted(dropped))
+    if default_accounts or 'default_accounts' in settings:
+        settings['default_accounts'] = default_accounts
 
 
 def validate_settings_post(payload, current=None):
@@ -842,6 +1079,13 @@ def backup_can_restore(zf, names, settings):
 #: authoritative nameservers.
 DEFAULT_EDGEDNS_PROPAGATION_SECONDS = 180
 
+#: Cloudflare: the certbot plugin's own default is 10. CertMate waited 60,
+#: which was 60% of the time to a first certificate on a fresh install.
+#: Measured on Let's Encrypt staging from a fresh instance, 33 issuances on
+#: new names: 13 of 13 at 10 seconds, 10 of 10 at 20 and at 30. 20 is twice
+#: the shortest wait that never failed.
+DEFAULT_CLOUDFLARE_PROPAGATION_SECONDS = 20
+
 #: Propagation defaults CertMate used to write, per provider: (retired value,
 #: current value, last version that wrote the retired one). Every install that
 #: ever saved its settings has the default of its day stored in settings.json,
@@ -852,6 +1096,7 @@ DEFAULT_EDGEDNS_PROPAGATION_SECONDS = 180
 #: refuse a rollback over a default.
 RETIRED_PROPAGATION_DEFAULTS = {
     'edgedns': (90, DEFAULT_EDGEDNS_PROPAGATION_SECONDS, (2, 40, 0)),
+    'cloudflare': (60, DEFAULT_CLOUDFLARE_PROPAGATION_SECONDS, (2, 50, 2)),
 }
 
 
@@ -880,6 +1125,80 @@ def _move_retired_propagation_defaults(settings):
     return moved
 
 
+# Settings that load_settings() takes from the environment instead of the file
+# (variable name, path in the settings document). The overlay exists in memory
+# only: save_settings() puts back what the file held (#1397), so a value an
+# operator delivers through the environment or a Kubernetes Secret never lands
+# in settings.json, and unsetting the variable returns the saved value.
+# The third item is the form a value takes once save_settings() has validated
+# it (the address is stripped and lower-cased), so a value that came from the
+# environment is still recognised after that.
+_ENV_OVERLAYS = (
+    ('LETSENCRYPT_EMAIL', ('email',), lambda value: value.strip().lower()),
+    ('CLOUDFLARE_TOKEN', ('dns_providers', 'cloudflare', 'accounts', 'default', 'api_token'),
+     lambda value: value),
+)
+
+_ABSENT = object()
+
+
+def _value_at(document, path):
+    for key in path:
+        if not isinstance(document, dict) or key not in document:
+            return _ABSENT
+        document = document[key]
+    return document
+
+
+def _restore_saved(result, path, on_disk):
+    """Make ``result`` at ``path`` what ``on_disk`` holds there.
+
+    If the file holds nothing there, the key goes, with the dicts left empty.
+    """
+    saved = _value_at(on_disk, path)
+    parents = [result]
+    for key in path[:-1]:
+        child = parents[-1].get(key) if isinstance(parents[-1], dict) else None
+        if not isinstance(child, dict):
+            if saved is _ABSENT:
+                return
+            child = parents[-1][key] = {}
+        parents.append(child)
+    if saved is _ABSENT:
+        parents[-1].pop(path[-1], None)
+        for depth in range(len(path) - 1, 0, -1):
+            if parents[depth]:
+                break
+            del parents[depth - 1][path[depth - 1]]
+    else:
+        parents[-1][path[-1]] = copy.deepcopy(saved)
+
+
+def _put_back_environment_overlay(settings, on_disk, managed_paths=()):
+    """A copy of ``settings`` in which nothing that came from outside the file is what gets written.
+
+    Two things are applied when the settings are read and must not be saved:
+
+    * a value from the environment, put back only while it is still the
+      environment's (one an operator changed to something else is theirs and
+      is kept);
+    * an account the configuration file declares (#1317), always, because the
+      file is its only source.
+
+    Each is put back to what the file held there, or removed again, with the
+    empty dicts it created, if the file never had it.
+    """
+    result = copy.deepcopy(settings)
+    for variable, path, normalised in _ENV_OVERLAYS:
+        wanted = os.getenv(variable)
+        if not wanted or _value_at(result, path) not in (wanted, normalised(wanted)):
+            continue
+        _restore_saved(result, path, on_disk)
+    for path in managed_paths:
+        _restore_saved(result, path, on_disk)
+    return result
+
+
 class SettingsManager:
     """Class to handle settings management and migrations"""
 
@@ -889,9 +1208,72 @@ class SettingsManager:
         # RLock so internal calls (atomic_update -> load -> save, or
         # load -> save during migration) do not deadlock on the same thread.
         self._lock = threading.RLock()
+        # Work a holder of `_lock` hands to `_after_unlock`, kept per thread
+        # and run when that thread's outermost hold ends. See `_locked`.
+        self._hold = threading.local()
+        # Pre-save backups no longer queue on `_lock`, so they queue on this:
+        # two built at once would each hold a copy of the audit chain in
+        # memory and race on retention.
+        self._backup_lock = threading.Lock()
         # Optional callable that hashes a legacy api_bearer_token at save time.
         # Wired by the factory after AuthManager is constructed.
         self._token_hasher = None
+        # Accounts declared in CERTMATE_CONFIG_FILE (#1317), or None. Read once:
+        # a file that cannot be used stops the process here, before any setting
+        # is served.
+        self._managed = self._read_managed_configuration()
+
+    @contextlib.contextmanager
+    def _locked(self):
+        """Hold the settings lock; when this thread's outermost hold ends, run what was deferred.
+
+        `_lock` is re-entrant and `update`/`atomic_update` hold it around
+        `save_settings`, so `save_settings` cannot release it itself: the
+        work it wants done unlocked is handed to `_after_unlock` and runs
+        here, after the release, before the outermost caller returns.
+        """
+        outermost = not getattr(self._hold, 'depth', 0)
+        deferred = []
+        try:
+            with self._lock:
+                if outermost:
+                    self._hold.deferred = deferred
+                self._hold.depth = getattr(self._hold, 'depth', 0) + 1
+                try:
+                    yield
+                finally:
+                    self._hold.depth -= 1
+        finally:
+            if outermost:
+                self._hold.deferred = None
+                for job in deferred:
+                    job()
+
+    def _after_unlock(self, job):
+        """Run *job* once this thread no longer holds the settings lock. Call it inside `_locked`."""
+        self._hold.deferred.append(job)
+
+    @staticmethod
+    def _read_managed_configuration():
+        path = managed_configuration.configured_path()
+        if not path:
+            return None
+        try:
+            managed = managed_configuration.load(path, is_secret_field=_is_secret_account_field,
+                                                 known_providers=_managed_known_providers())
+        except managed_configuration.ManagedConfigurationError as error:
+            raise ManagedConfigurationUnusable(str(error)) from error
+        logger.info("Configuration file %s declares %d account(s); they are applied on every read and never saved.",
+                    path, len(managed.account_paths))
+        return managed
+
+    def _managed_paths(self):
+        return self._managed.restore_paths if self._managed else ()
+
+    def _apply_managed(self, settings):
+        if self._managed:
+            self._managed.apply(settings)
+        return settings
 
     # ------------------------------------------------------------------
     # Request-scoped settings cache
@@ -957,11 +1339,16 @@ class SettingsManager:
         persisted atomically. Returns the bool from save_settings so
         callers can react to validation failures.
         """
-        with self._lock:
+        with self._locked():
             # From disk, never from the request cache — see load_settings.
             settings = self.load_settings(use_cache=False)
             mutator(settings)
             return self.save_settings(settings, reason)
+
+    @property
+    def managed_account_paths(self) -> tuple:
+        """The accounts CERTMATE_CONFIG_FILE declares, as paths in the settings (#1317)."""
+        return self._managed.account_paths if self._managed else ()
 
     def atomic_update(self, incoming: dict, protected_keys=('users', 'api_keys', 'local_auth_enabled')) -> bool:
         """Thread-safe read-merge-write for settings.
@@ -977,7 +1364,7 @@ class SettingsManager:
         fields have been stripped — from clobbering the previously-saved
         credential for the same backend or CA provider.
         """
-        with self._lock:
+        with self._locked():
             # From disk, never from the request cache — see load_settings.
             # `protected_keys` below restores users/api_keys from `existing`,
             # so a cached `existing` made the protection restore a stale copy:
@@ -988,6 +1375,11 @@ class SettingsManager:
                 _fold_legacy_ca_write(
                     existing.get('ca_providers'), incoming['ca_providers'],
                     incoming.get('default_ca_accounts', existing.get('default_ca_accounts')))
+            if isinstance(incoming.get('dns_providers'), dict):
+                incoming = {**incoming, 'dns_providers': copy.deepcopy(incoming['dns_providers'])}
+                _fold_legacy_dns_write(
+                    existing.get('dns_providers'), incoming['dns_providers'],
+                    incoming.get('default_accounts', existing.get('default_accounts')))
             merged = {**existing, **incoming}
             for key, value in incoming.items():
                 if (key in _DEEP_MERGE_SETTINGS_KEYS
@@ -1158,7 +1550,7 @@ class SettingsManager:
             import copy as _copy
             return _copy.deepcopy(cached)
 
-        with self._lock:
+        with self._locked():
             default_settings = {
                 # The shape a fresh install writes (#669). Present here as well
                 # as in the stamping below because a fresh install never
@@ -1181,6 +1573,10 @@ class SettingsManager:
                 'default_key_type': 'rsa',
                 'default_key_size': 2048,
                 'default_elliptic_curve': 'secp256r1',
+                # Client certificates' keys (#1421): RSA 2048, what every one had before.
+                'client_cert_key_type': 'rsa',
+                'client_cert_key_size': 2048,
+                'client_cert_elliptic_curve': 'secp256r1',
                 'pfx_password': '',  # Encrypts the on-disk .pfx export; empty = disabled (#230)
                 'dns_providers': {},  # Start with empty DNS providers - only add what's actually configured
                 'certificate_storage': {  # New storage backend configuration
@@ -1271,34 +1667,23 @@ class SettingsManager:
                 'default_key_type': 'rsa',
                 'default_key_size': 2048,
                 'default_elliptic_curve': 'secp256r1',
+                'client_cert_key_type': 'rsa',
+                'client_cert_key_size': 2048,
+                'client_cert_elliptic_curve': 'secp256r1',
                 'pfx_password': '',  # Encrypts the on-disk .pfx export; empty = disabled (#230)
-                'dns_providers': {
-                    'cloudflare': {'api_token': ''},
-                    'route53': {'access_key_id': '', 'secret_access_key': '', 'region': 'us-east-1'},
-                    'azure': {'subscription_id': '', 'resource_group': '', 'tenant_id': '', 'client_id': '', 'client_secret': ''},
-                    'google': {'project_id': '', 'service_account_key': ''},
-                    'powerdns': {'api_url': '', 'api_key': ''},
-                    'digitalocean': {'api_token': ''},
-                    'linode': {'api_key': ''},
-                    'edgedns': {'client_token': '', 'client_secret': '', 'access_token': '', 'host': ''},
-                    'gandi': {'api_token': ''},
-                    'ovh': {'endpoint': '', 'application_key': '', 'application_secret': '', 'consumer_key': ''},
-                    'namecheap': {'username': '', 'api_key': ''},
-                    'arvancloud': {'api_key': ''},
-                    'infomaniak': {'api_token': ''},
-                    'acme-dns': {'api_url': '', 'username': '', 'password': '', 'subdomain': ''},
-                    'duckdns': {'api_token': ''},
-                    'hetzner-cloud': {'api_token': ''}
-                },
+                # No provider until one is configured. Sixteen empty ones used
+                # to be listed here, and the migration made each an account
+                # with no credentials (audit P05).
+                'dns_providers': {},
                 'certificate_storage': default_settings['certificate_storage'],
                 'oidc': default_settings['oidc'],
             }
 
             if not self.settings_file.exists():
                 # First time setup - create with full template for web UI
-                logger.info("Creating initial settings file with full provider template for first-time setup")
+                logger.info("Creating initial settings file for first-time setup")
                 self.save_settings(first_time_template)
-                return first_time_template
+                return self._apply_managed(copy.deepcopy(first_time_template))
 
             try:
                 settings = self.file_ops.safe_file_read(self.settings_file, is_json=True)
@@ -1321,7 +1706,7 @@ class SettingsManager:
                         logger.warning("Settings file is empty and no usable backup exists; "
                                        "recreating it with the first-time template")
                         self.save_settings(first_time_template)
-                        return first_time_template
+                        return self._apply_managed(copy.deepcopy(first_time_template))
                     if settings is None:
                         # Do NOT recreate the file. safe_file_read returns the
                         # default for a JSON typo, a PermissionError and an
@@ -1420,6 +1805,7 @@ class SettingsManager:
                     'renewal_threshold_days', 'api_bearer_token', 'setup_completed',
                     'dns_provider', 'challenge_type',
                     'default_key_type', 'default_key_size', 'default_elliptic_curve',
+                    'client_cert_key_type', 'client_cert_key_size', 'client_cert_elliptic_curve',
                     'oidc',
                 ]
                 for key in essential_keys:
@@ -1436,12 +1822,12 @@ class SettingsManager:
                     settings['dns_providers'] = {}
                     was_migrated = True
 
-                dns_providers_before = {
-                    provider: dict(config) if isinstance(config, dict) else config
-                    for provider, config in settings.get('dns_providers', {}).items()
-                }
+                # Deep: the migration also changes accounts inside a provider,
+                # and the default account of each.
+                dns_before = copy.deepcopy(
+                    (settings.get('dns_providers', {}), settings.get('default_accounts')))
                 settings = self.migrate_dns_providers_to_multi_account(settings)
-                if settings.get('dns_providers', {}) != dns_providers_before:
+                if (settings.get('dns_providers', {}), settings.get('default_accounts')) != dns_before:
                     was_migrated = True
 
                 # Before anyone can rename a webhook or a deploy target, give
@@ -1571,6 +1957,10 @@ class SettingsManager:
                         accounts['default'] = default_account
                     default_account['api_token'] = os.getenv('CLOUDFLARE_TOKEN')
 
+                # Accounts the configuration file declares win over any saved
+                # account with the same id, and are not saved (#1317).
+                self._apply_managed(settings)
+
                 # Cache the canonical version. Return a deepcopy so the
                 # caller's in-place mutations cannot pollute the cache for
                 # subsequent readers in the same request. (See the cache-hit
@@ -1601,6 +1991,34 @@ class SettingsManager:
                 # request long.
                 return default_settings
 
+    def _pre_save_backup(self, settings, backup_reason):
+        """The backup `save_settings` takes, built outside the settings lock. Never raises."""
+        try:
+            with self._backup_lock:
+                # An automatic backup is complete — and therefore able
+                # to restore this instance — only when a passphrase is
+                # configured to encrypt it (#655).
+                #
+                # `include_secrets` and encryption are independent in
+                # create_unified_backup: complete WITHOUT a passphrase
+                # writes a plaintext credential dump to disk on every
+                # settings save. Masked WITH one is merely a wasted
+                # opportunity. So the two are tied together here, and
+                # this path never produces the dangerous combination.
+                # A manual backup can still opt into plaintext; that is
+                # a deliberate, audit-logged operator choice.
+                can_encrypt = bool(_backup_passphrase())
+                result = self.file_ops.create_unified_backup(
+                    settings, backup_reason, include_secrets=can_encrypt)
+            if not result:
+                logger.warning("Pre-save backup failed (disk full or permission error?). "
+                               "The save went ahead, but no restore point was created.")
+            elif not can_encrypt:
+                self._warn_no_restore_point_once()
+        except Exception as backup_err:
+            logger.warning("Pre-save backup raised an exception: %s. "
+                           "The save went ahead.", backup_err)
+
     def save_settings(self, settings, backup_reason="auto_save"):
         """Save settings to file with validation and automatic backup.
 
@@ -1608,38 +2026,49 @@ class SettingsManager:
         from a single caller must use atomic_update() to be race-free across
         threads — wrapping save_settings alone is not enough.
         """
-        with self._lock:
+        with self._locked():
             try:
-                # Create backup before saving (if settings file exists).
+                # What the environment supplies at load is not saved, and not
+                # backed up either (#1397): the document the file holds is read
+                # first, so both the backup and the write put it back.
+                on_disk = {}
+                if self.settings_file.exists() and (
+                        self._managed or any(os.getenv(variable) for variable, _, _ in _ENV_OVERLAYS)):
+                    try:
+                        read = self.file_ops.safe_file_read(self.settings_file, is_json=True)
+                        size = self.settings_file.stat().st_size
+                    except (OSError, ValueError):
+                        read, size = None, 1
+                    if isinstance(read, dict):
+                        on_disk = read
+                    elif size > 0:
+                        # Content that cannot be read cannot be told from the
+                        # overlay: refuse, and leave the file as it is.
+                        logger.error("Not saving settings: %s exists but could not be read, so what the "
+                                     "environment or the configuration file supplies cannot be "
+                                     "told apart from the saved values.",
+                                     self.settings_file)
+                        return False
+
+                if self._managed:
+                    on_disk = self._managed.normalise_baseline(on_disk)
+
+                # Take a backup with this save (if settings file exists).
                 # A failed backup is logged as a warning but does not block the save —
                 # the caller's changes should not be lost just because disk is temporarily full.
                 # backup_reason=None disables backup (high-frequency writes like
                 # API key last_used_at updates).
+                #
+                # What goes into it is fixed here, under the lock; the archive
+                # is built once the lock is released, before the outermost
+                # caller returns. It used to be built here: the zip carries the
+                # audit chain, which grows with every download, so on a busy
+                # instance it took a minute, and every read and write of the
+                # settings — a download's last_used_at write among them —
+                # waited for it.
                 if backup_reason is not None and self.settings_file.exists():
-                    try:
-                        # An automatic backup is complete — and therefore able
-                        # to restore this instance — only when a passphrase is
-                        # configured to encrypt it (#655).
-                        #
-                        # `include_secrets` and encryption are independent in
-                        # create_unified_backup: complete WITHOUT a passphrase
-                        # writes a plaintext credential dump to disk on every
-                        # settings save. Masked WITH one is merely a wasted
-                        # opportunity. So the two are tied together here, and
-                        # this path never produces the dangerous combination.
-                        # A manual backup can still opt into plaintext; that is
-                        # a deliberate, audit-logged operator choice.
-                        can_encrypt = bool(_backup_passphrase())
-                        result = self.file_ops.create_unified_backup(
-                            settings, backup_reason, include_secrets=can_encrypt)
-                        if not result:
-                            logger.warning("Pre-save backup failed (disk full or permission error?). "
-                                           "Proceeding with save, but no restore point was created.")
-                        elif not can_encrypt:
-                            self._warn_no_restore_point_once()
-                    except Exception as backup_err:
-                        logger.warning("Pre-save backup raised an exception: %s. "
-                                       "Proceeding with save.", backup_err)
+                    snapshot = _put_back_environment_overlay(settings, on_disk, self._managed_paths())
+                    self._after_unlock(lambda: self._pre_save_backup(snapshot, backup_reason))
 
                 # Validate settings structure
                 if not isinstance(settings, dict):
@@ -1693,8 +2122,8 @@ class SettingsManager:
                             settings.pop('api_bearer_token')
                             logger.warning(
                                 "Hashed api_bearer_token and removed plaintext from settings.json. "
-                                "The token still authenticates via its hash; rotate it via the API Keys UI "
-                                "if you no longer have a copy."
+                                "The token still authenticates via its hash; to rotate it, set API_BEARER_TOKEN "
+                                "(or API_BEARER_TOKEN_FILE) and restart."
                             )
 
                 # Validate dns_provider against supported set.
@@ -1712,24 +2141,11 @@ class SettingsManager:
                 # creation. The migration path above guarantees all three keys
                 # exist for upgraded installs, so the only callers that hit
                 # this branch with a partial set are POSTs from the UI/API.
-                key_type = settings.get('default_key_type')
-                key_size = settings.get('default_key_size')
-                elliptic_curve = settings.get('default_elliptic_curve')
-                if key_type is not None or key_size is not None or elliptic_curve is not None:
-                    # Save-time validation only checks the active branch
-                    # (RSA → key_size; ECDSA → elliptic_curve). The unused
-                    # field on the inactive branch is allowed to keep its
-                    # default value (so toggling RSA↔ECDSA via the UI does
-                    # not require both to be wiped on every switch).
-                    if key_type == 'rsa':
-                        check = validate_key_options(key_type, key_size, None)
-                    elif key_type == 'ecdsa':
-                        check = validate_key_options(key_type, None, elliptic_curve)
-                    else:
-                        check = validate_key_options(key_type, key_size, elliptic_curve)
-                    is_valid, err = check
-                    if not is_valid:
-                        logger.error(f"Invalid certificate key defaults: {err}")
+                # The server certificates' triple and the client certificates' (#1421).
+                for prefix in ('default_', 'client_cert_'):
+                    err = _invalid_key_defaults(settings, prefix)
+                    if err:
+                        logger.error(f"Invalid certificate key defaults ({prefix}*): {err}")
                         return False
 
                 # Validate domains
@@ -1746,7 +2162,7 @@ class SettingsManager:
                             logger.warning(
                                 "Skipped a domain entry that named no domain")
                             continue
-                        is_valid, domain_or_error = validate_domain(entry['domain'])
+                        is_valid, domain_or_error = validate_certificate_name(entry['domain'])
                         if not is_valid:
                             logger.warning(f"Invalid domain skipped: {domain_or_error}")
                             continue
@@ -1765,7 +2181,7 @@ class SettingsManager:
 
                 # Allow DNS propagation seconds override per provider
                 defaults = {
-                    'cloudflare': 60,
+                    'cloudflare': DEFAULT_CLOUDFLARE_PROPAGATION_SECONDS,
                     'route53': 60,
                     'digitalocean': 120,
                     'linode': 120,
@@ -1792,8 +2208,10 @@ class SettingsManager:
                     for k, v in defaults.items():
                         settings['dns_propagation_seconds'].setdefault(k, v)
 
+                to_write = _put_back_environment_overlay(settings, on_disk, self._managed_paths())
+
                 # Save settings
-                if self.file_ops.safe_file_write(self.settings_file, settings, is_json=True):
+                if self.file_ops.safe_file_write(self.settings_file, to_write, is_json=True):
                     logger.info("Settings saved successfully")
                     # Invalidate the request-scoped cache: a caller in the
                     # same request that loads again must see the new values
@@ -1838,33 +2256,7 @@ class SettingsManager:
         try:
             dns_providers = settings.get('dns_providers', {})
 
-            # Define credential keys for each provider (same as used later)
-            old_config_keys = {
-                'cloudflare': ['api_token'],
-                'route53': ['access_key_id', 'secret_access_key', 'region',
-                            'auth_mode', 'assume_role_arn'],
-                'azure': ['subscription_id', 'resource_group', 'tenant_id', 'client_id', 'client_secret'],
-                'google': ['project_id', 'service_account_key'],
-                'powerdns': ['api_url', 'api_key'],
-                'digitalocean': ['api_token'],
-                'linode': ['api_key'],
-                'gandi': ['api_token'],
-                'ovh': ['endpoint', 'application_key', 'application_secret', 'consumer_key'],
-                'namecheap': ['username', 'api_key'],
-                'rfc2136': ['nameserver', 'tsig_key', 'tsig_secret', 'api_key'],
-                'vultr': ['api_key'],
-                'hetzner': ['api_token'],
-                'hetzner-cloud': ['api_token'],
-                'porkbun': ['api_key', 'secret_key'],
-                'godaddy': ['api_key', 'secret'],
-                'he-ddns': ['username', 'password'],
-                'arvancloud': ['api_key'],
-                'infomaniak': ['api_token'],
-                'acme-dns': ['api_url', 'username', 'password', 'subdomain'],
-                'duckdns': ['api_token'],
-                'edgedns': ['client_token', 'client_secret', 'access_token', 'host'],
-                'custom-script': ['auth_hook', 'cleanup_hook']
-            }
+            old_config_keys = _DNS_FLAT_CREDENTIAL_KEYS
 
             # Check if migration is needed
             needs_migration = False
@@ -1878,6 +2270,7 @@ class SettingsManager:
                             break
 
             if not needs_migration:
+                _tidy_dns_accounts(settings)
                 return settings
 
             logger.info("Migrating DNS providers to multi-account format")
@@ -1941,6 +2334,7 @@ class SettingsManager:
                         # Use 'default' as the default account ID
                         settings['default_accounts'][provider_name] = 'default'
 
+            _tidy_dns_accounts(settings)
             logger.info("DNS provider migration completed successfully")
             return settings
 
@@ -2113,3 +2507,226 @@ class SettingsManager:
 
         # Fall back to default provider
         return settings.get('dns_provider', 'cloudflare')
+
+
+def _digest(value) -> bytes:
+    """A digest to compare a written value with the one in effect, in memory only."""
+    return hashlib.sha256(str(value).encode('utf-8')).digest()
+
+
+_IAM_UNUSED_KEYS = frozenset({'access_key_id', 'secret_access_key'})
+
+
+def _broken_reference(raw_account, field):
+    """The reference of *raw_account* that does not resolve, preferring *field*'s own.
+
+    ``(reference key, problem, the field it belongs to)`` or None. The
+    account is unusable for issuance if any of its references fails
+    (`secret_refs.resolve`), so another field's is reported too, as that
+    field's: it is not where *field* is read from.
+    """
+    from .secret_refs import SecretReferenceError, resolve_field
+    bases = [field, *sorted({key[:-len(suffix)] for key in raw_account
+                             for suffix in ('_file', '_env') if key.endswith(suffix)} - {field})]
+    for base in bases:
+        try:
+            resolve_field(raw_account, base)
+        except SecretReferenceError as error:
+            reference = next(base + suffix for suffix in ('_file', '_env')
+                             if isinstance(raw_account.get(base + suffix), str)
+                             and raw_account[base + suffix].strip())
+            return reference, error.problem, base
+    return None
+
+
+def _what_decides(settings_manager, raw_account, provider, used, field, effective):
+    """By what, by name, a DNS account field is not the value written: ``{'by', ...}``."""
+    if ('dns_providers', provider, 'accounts', used) in settings_manager.managed_account_paths:
+        return {'by': managed_configuration.CONFIG_FILE_ENV}
+    if effective is None:
+        broken = _broken_reference(raw_account, field)
+        if broken:
+            reference, problem, owner = broken
+            entry = {'by': reference, 'problem': problem}
+            if owner != field:
+                entry['reference_of'] = owner
+            return entry
+    for variable, path, normalised in _ENV_OVERLAYS:
+        wanted = os.getenv(variable)
+        if (wanted and path == ('dns_providers', provider, 'accounts', used, field)
+                and effective is not None and _digest(normalised(wanted)) == _digest(effective)):
+            return {'by': variable}
+    for suffix in ('_file', '_env'):
+        if raw_account.get(field + suffix):
+            return {'by': field + suffix}
+    if provider == 'route53' and field in _IAM_UNUSED_KEYS and raw_account.get('auth_mode') == 'iam_role':
+        return {'by': 'auth_mode'}
+    return {'by': 'another setting'}
+
+
+def _raw_account(loaded, provider, account_id, used):
+    """The account as saved (references unresolved): the one used, else the one written to."""
+    provider_config = (loaded.get('dns_providers') or {}).get(provider) or {}
+    if not isinstance(provider_config, dict):
+        return {}
+    accounts = provider_config.get('accounts')
+    if not isinstance(accounts, dict):
+        return provider_config
+    wanted = used or account_id or (loaded.get('default_accounts') or {}).get(provider) or 'default'
+    account = accounts.get(wanted)
+    return account if isinstance(account, dict) else {}
+
+
+def _written_fields(fields):
+    """The fields of a written account that carry a value to compare."""
+    return {field: value for field, value in fields.items()
+            if isinstance(value, str) and value.strip() and not field.endswith(('_env', '_file'))}
+
+
+def _setting_of(prefix, field):
+    return prefix if prefix == 'cloudflare_token' else f'{prefix}.{field}'
+
+
+def _dns_fields_not_in_effect(settings_manager, dns_manager, loaded, provider, account_id, prefix, fields):
+    """The fields of one written DNS account whose value in effect is another.
+
+    In effect is what issuance reads: `get_dns_provider_account_config`, with
+    references resolved and the environment and the configuration file
+    applied. Compared by digest; no value is returned or logged.
+    """
+    config, used = dns_manager.get_dns_provider_account_config(provider, account_id=account_id)
+    raw_account = _raw_account(loaded, provider, account_id, used)
+    found = []
+    for field, value in _written_fields(fields).items():
+        effective = (config or {}).get(field)
+        if effective is not None and _digest(value) == _digest(effective):
+            continue
+        found.append({'setting': _setting_of(prefix, field),
+                      **_what_decides(settings_manager, raw_account, provider, used, field, effective)})
+    return found
+
+
+# What the read-back may meet and survive. The save has been written by the
+# time it runs: a failure here must not turn into an answer that says it was
+# not (review of UX audit P19: a reference that was not UTF-8 made a written
+# save answer 500). Each value it could not check says so instead.
+_READ_BACK_ERRORS = (OSError, ValueError, TypeError, KeyError, AttributeError, LookupError)
+
+
+def _unchecked(prefix, fields):
+    return [{'setting': _setting_of(prefix, field), 'by': 'unchecked'} for field in _written_fields(fields)]
+
+
+def _email_not_in_effect(settings_manager, ca_manager, loaded, email):
+    """The contact email, read back the way issuance picks it, or None when it is in effect.
+
+    Issuance (`CertificateService.resolve_ca_email`) takes the email of the
+    default CA's account when it has one, the contact email otherwise.
+    """
+    from .ca_manager import CAManager, resolve_ca_account
+    default_ca = loaded.get('default_ca') or 'letsencrypt'
+    try:
+        account, used = resolve_ca_account(ca_manager or CAManager(settings_manager), default_ca,
+                                           settings=loaded)
+    except ValueError:
+        # Issuance refuses a request that takes this default CA.
+        return {'setting': 'email', 'by': 'default_ca', 'ca': default_ca}
+    own = str((account or {}).get('email') or '').strip().lower()
+    effective = own or str(loaded.get('email') or '').strip().lower()
+    if _digest(email.strip().lower()) == _digest(effective):
+        return None
+    if own:
+        return {'setting': 'email', 'by': f'ca_providers.{default_ca}.accounts.{used or "default"}.email'}
+    pinned = os.getenv('LETSENCRYPT_EMAIL')
+    if pinned and _digest(pinned.strip().lower()) == _digest(effective):
+        return {'setting': 'email', 'by': 'LETSENCRYPT_EMAIL'}
+    return {'setting': 'email', 'by': 'another setting'}
+
+
+def settings_not_in_effect(settings_manager, dns_manager, written: dict, ca_manager=None) -> list:
+    """What a settings write set that CertMate does not use, after the write.
+
+    For the contact email and for every field written into a DNS provider's
+    account (and the legacy `cloudflare_token`), the value in effect is
+    read back the way issuance reads it and compared with the value written:
+    the email through the default CA's account (`resolve_ca_account`, as
+    `CertificateService.resolve_ca_email` does), the DNS fields through
+    `DNSManager.get_dns_provider_account_config`. Each that differs is
+    ``{'setting': <dotted path>, 'by': <what decides>}``: LETSENCRYPT_EMAIL,
+    CLOUDFLARE_TOKEN, CERTMATE_CONFIG_FILE, the default CA account's email
+    path, ``default_ca`` (with ``ca``), a reference field, ``auth_mode``, or
+    "another setting" when it cannot be named. A reference that does not
+    resolve adds ``problem`` (secret_refs.PROBLEMS), and ``reference_of`` when
+    it is another field's, which makes the account unusable without being
+    where the written field is read from. ``by`` is ``unchecked`` for a value
+    the read-back could not check: it never fails the save it follows. No
+    credential value is returned or logged (UX perception audit, 2026-11-18,
+    P19). Other settings are not checked.
+    """
+    loaded = settings_manager.load_settings() or {}
+    found = []
+    if _written_email(written):
+        try:
+            entry = _email_not_in_effect(settings_manager, ca_manager, loaded, written['email'])
+        except _READ_BACK_ERRORS as error:
+            logger.warning("Could not check the contact email written: %s", error.__class__.__name__)
+            entry = {'setting': 'email', 'by': 'unchecked'}
+        if entry:
+            found.append(entry)
+    if dns_manager is None:
+        return found
+    for provider, account_id, prefix, fields in _dns_targets(written):
+        try:
+            found.extend(_dns_fields_not_in_effect(
+                settings_manager, dns_manager, loaded, provider, account_id, prefix, fields))
+        except _READ_BACK_ERRORS as error:
+            logger.warning("Could not check the %s account written to %s: %s",
+                           provider, prefix, error.__class__.__name__)
+            found.extend(_unchecked(prefix, fields))
+    return found
+
+
+def _written_email(written):
+    email = written.get('email')
+    return isinstance(email, str) and bool(email.strip())
+
+
+def _dns_targets(written):
+    """Each DNS account a write sets: ``(provider, account_id or None, prefix, fields)``."""
+    targets = []
+    providers = written.get('dns_providers')
+    for provider, entry in (providers.items() if isinstance(providers, dict) else ()):
+        if not isinstance(entry, dict):
+            continue
+        accounts = entry.get('accounts')
+        for account_id, fields in (accounts.items() if isinstance(accounts, dict) else ()):
+            if isinstance(fields, dict):
+                targets.append((provider, account_id, f'dns_providers.{provider}.accounts.{account_id}', fields))
+        flat = {key: value for key, value in entry.items() if key != 'accounts'}
+        if flat:
+            # A flat write lands in the account issuance takes by default.
+            targets.append((provider, None, f'dns_providers.{provider}', flat))
+    legacy = written.get('cloudflare_token')
+    if isinstance(legacy, str) and legacy.strip():
+        # Nothing reads this key: the token used is the default account's.
+        targets.append(('cloudflare', None, 'cloudflare_token', {'api_token': legacy}))
+    return targets
+
+
+def not_in_effect_after_write(settings_manager, dns_manager, written: dict, ca_manager=None) -> list:
+    """`settings_not_in_effect`, for a save that has been written: never raises.
+
+    The settings routes answer with this after the write succeeded. An error
+    of any kind here would turn that answer into a 500 that says the save
+    failed (review of UX audit P19, measured with a reference that was not
+    UTF-8). So whatever it meets is logged by class, and every value written
+    is listed as unchecked: what the answer then says is true.
+    """
+    try:
+        return settings_not_in_effect(settings_manager, dns_manager, written, ca_manager=ca_manager)
+    except Exception as error:  # see the docstring; counted in check_exception_budget
+        logger.warning("Could not check the settings written: %s", error.__class__.__name__)
+        unchecked = [{'setting': 'email', 'by': 'unchecked'}] if _written_email(written) else []
+        for _, _, prefix, fields in _dns_targets(written):
+            unchecked.extend(_unchecked(prefix, fields))
+        return unchecked

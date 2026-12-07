@@ -29,21 +29,22 @@ its metadata carries a warning that the external copy is missing or stale.
 | Local filesystem (default) | `local_filesystem` | nothing to install | none |
 | Azure Key Vault | `azure_keyvault` | no | `requirements-azure-storage.txt` |
 | AWS Secrets Manager | `aws_secrets_manager` | yes (`boto3`) | `requirements-aws-storage.txt` |
-| HashiCorp Vault | `hashicorp_vault` | no | `requirements-vault-storage.txt` |
+| HashiCorp Vault | `hashicorp_vault` | yes (`hvac`) | `requirements-vault-storage.txt`, for `requirements-minimal.txt` |
 | Infisical | `infisical` | no | `requirements-infisical-storage.txt` |
 | S3-compatible object storage | `s3_compatible` | yes (`boto3`) | none: `boto3` is in `requirements.txt` |
 
 `requirements-storage-all.txt` installs every backend's SDK.
-`requirements-minimal.txt` installs none of them, not even `boto3`, so AWS
-Secrets Manager and S3-compatible storage need it too.
+`requirements-minimal.txt` installs none of them, not even `boto3` or `hvac`,
+so AWS Secrets Manager, S3-compatible storage and HashiCorp Vault need theirs
+too.
 
 ### Adding a backend's SDK
 
 **From source:** install the requirements file into CertMate's environment, for
-example `pip install -r requirements-vault-storage.txt`.
+example `pip install -r requirements-azure-storage.txt`.
 
 **Docker:** the image ships no pip, so the SDK goes into an image of your own.
-Either build CertMate with `--build-arg EXTRA_REQUIREMENTS=requirements-vault-storage.txt`
+Either build CertMate with `--build-arg EXTRA_REQUIREMENTS=requirements-azure-storage.txt`
 (several files are separated by spaces), or derive an image from the published
 one:
 
@@ -52,7 +53,7 @@ FROM fabriziosalmi/certmate:latest
 USER root
 RUN /opt/venv/bin/python -m ensurepip && \
     /opt/venv/bin/python -m pip install --no-cache-dir -c requirements.constraints \
-        -r requirements-vault-storage.txt && \
+        -r requirements-azure-storage.txt && \
     /opt/venv/bin/python -m pip uninstall -y pip
 USER certmate
 ```
@@ -69,8 +70,44 @@ Backend**. Pick the backend, fill in its settings, use **Test Connection**,
 then save. Saving does not move existing certificates; see
 [Migrating between backends](#migrating-between-backends).
 
+**Test Connection** lists the backend's certificates with the settings in the
+form. An unreachable host, a refused credential or a missing permission is
+reported as a failure, never as an empty store, and a backend whose SDK is not
+installed says which requirements file installs it. An empty store reports
+success with a count of 0.
+
+The settings page never shows a saved secret, so after a reload its secret
+fields are empty. **Test Connection**, **Migrate Certificates** and saving all
+read an empty secret field as "use the saved one". The Vault token and
+Infisical's client credentials are reused only with the `vault_url` or
+`site_url` they were saved for: testing another address asks for them to be
+entered.
+
 The examples below show the same settings as they are stored in
 `settings.json`.
+
+### Keeping a credential out of settings.json
+
+Any credential field in a backend's config can be supplied by reference
+instead of as a literal, so the secret never sits in `settings.json`: name a
+file with `<field>_file` or an environment variable with `<field>_env`. For
+example, instead of `"vault_token": "hvs.xxxx"`:
+
+```json
+"hashicorp_vault": {
+  "vault_url": "https://vault.example:8200",
+  "vault_token_file": "/run/secrets/vault-token"
+}
+```
+
+The same works for `client_secret_file` / `client_secret_env` on Azure, the AWS
+keys, and so on. Precedence is `_file`, then `_env`, then the literal; a
+reference that cannot be resolved makes the backend fall back to local disk and
+report degraded on `/health` rather than run with an empty credential; a
+trailing newline (as `kubectl create secret --from-file` writes) is stripped.
+This is the same mechanism the DNS provider tokens and the OIDC client secret
+use. The reference is read when the backend initializes (on a config change or
+a restart), not on every store, because the backend client is long-lived.
 
 ### Local filesystem
 
@@ -229,7 +266,8 @@ saved in settings, so migrate **before** switching:
 2. Migrate (`POST /api/storage/migrate`, or **Migrate Certificates** in
    Settings).
 3. Read the answer: `migrated_count`, `failed_count`, `total`, and
-   `migration_results`, one `true` or `false` per domain.
+   `migration_results`, one `true` or `false` per domain. The audit trail
+   records the migration as `failure` when `failed_count` is not 0.
 4. Switch the active backend (`POST /api/storage/config`, or save in Settings).
 5. Clean up the old storage yourself if you want to: CertMate never deletes it.
 

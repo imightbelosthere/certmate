@@ -20,7 +20,7 @@
    "headers": "the HTTP headers the delivery sends, set by the code"
   }
  },
- "contract_version": "2.49",
+ "contract_version": "2.85",
  "known_defects": {},
  "maps": {
   "GET /api/client-certs/stats": [
@@ -67,6 +67,45 @@
   ]
  },
  "routes": {
+  "DELETE /api/acme/eab-keys/<X>": {
+   "200": {
+    ".": [
+     "dict"
+    ],
+    "accounts": [
+     "int"
+    ],
+    "allowed_identifiers": [
+     "list"
+    ],
+    "allowed_identifiers[]": [
+     "str"
+    ],
+    "created_at": [
+     "str"
+    ],
+    "disabled": [
+     "bool"
+    ],
+    "kid": [
+     "str"
+    ],
+    "note": [
+     "str"
+    ]
+   },
+   "404": {
+    ".": [
+     "dict"
+    ],
+    "code": [
+     "str"
+    ],
+    "error": [
+     "str"
+    ]
+   }
+  },
   "DELETE /api/backups/delete/<X>/<X>": {
    "200": {
     ".": [
@@ -222,6 +261,178 @@
     ],
     "error": [
      "str"
+    ]
+   }
+  },
+  "GET /api/acme/accounts": {
+   "200": {
+    ".": [
+     "dict"
+    ],
+    "accounts": [
+     "list"
+    ],
+    "accounts[]": [
+     "dict"
+    ],
+    "accounts[].certificates": [
+     "int"
+    ],
+    "accounts[].contact": [
+     "list"
+    ],
+    "accounts[].contact[]": [
+     "str"
+    ],
+    "accounts[].created_at": [
+     "str"
+    ],
+    "accounts[].eab_kid": [
+     "str"
+    ],
+    "accounts[].id": [
+     "str"
+    ],
+    "accounts[].orders": [
+     "int"
+    ],
+    "accounts[].status": [
+     "str"
+    ]
+   }
+  },
+  "GET /api/acme/certificates": {
+   "200": {
+    ".": [
+     "dict"
+    ],
+    "certificates": [
+     "list"
+    ],
+    "certificates[]": [
+     "dict"
+    ],
+    "certificates[].account_id": [
+     "str"
+    ],
+    "certificates[].created_at": [
+     "str"
+    ],
+    "certificates[].eab_kid": [
+     "str"
+    ],
+    "certificates[].id": [
+     "str"
+    ],
+    "certificates[].names": [
+     "list"
+    ],
+    "certificates[].names[]": [
+     "str"
+    ],
+    "certificates[].not_after": [
+     "str"
+    ],
+    "certificates[].revocation_reason": [
+     "str"
+    ],
+    "certificates[].revoked_at": [
+     "str"
+    ],
+    "certificates[].serial": [
+     "str"
+    ],
+    "certificates[].status": [
+     "str"
+    ]
+   }
+  },
+  "GET /api/acme/eab-keys": {
+   "200": {
+    ".": [
+     "dict"
+    ],
+    "eab_keys": [
+     "list"
+    ],
+    "eab_keys[]": [
+     "dict"
+    ],
+    "eab_keys[].accounts": [
+     "int"
+    ],
+    "eab_keys[].allowed_identifiers": [
+     "list"
+    ],
+    "eab_keys[].allowed_identifiers[]": [
+     "str"
+    ],
+    "eab_keys[].created_at": [
+     "str"
+    ],
+    "eab_keys[].disabled": [
+     "bool"
+    ],
+    "eab_keys[].kid": [
+     "str"
+    ],
+    "eab_keys[].note": [
+     "str"
+    ]
+   }
+  },
+  "GET /api/acme/server": {
+   "200": {
+    ".": [
+     "dict"
+    ],
+    "allow_http": [
+     "bool"
+    ],
+    "allowed_identifiers": [
+     "list"
+    ],
+    "allowed_identifiers[]": [
+     "str"
+    ],
+    "directory_url": [
+     "str"
+    ],
+    "eab_keys": [
+     "list"
+    ],
+    "eab_keys[]": [
+     "dict"
+    ],
+    "eab_keys[].accounts": [
+     "int"
+    ],
+    "eab_keys[].allowed_identifiers": [
+     "list"
+    ],
+    "eab_keys[].allowed_identifiers[]": [
+     "str"
+    ],
+    "eab_keys[].created_at": [
+     "str"
+    ],
+    "eab_keys[].disabled": [
+     "bool"
+    ],
+    "eab_keys[].kid": [
+     "str"
+    ],
+    "eab_keys[].note": [
+     "str"
+    ],
+    "eab_required": [
+     "bool"
+    ],
+    "enabled": [
+     "bool"
+    ],
+    "validity_days": [
+     "int"
     ]
    }
   },
@@ -759,10 +970,52 @@
     "[].expiry_date": [
      "str"
     ],
+    "[].expiry_status": [
+     "str"
+    ],
     "[].external": [
      "bool"
     ],
+    "[].host": [
+     "str"
+    ],
     "[].imported_at": [
+     "str"
+    ],
+    "[].ip_address": [
+     "str"
+    ],
+    "[].key_algorithm": [
+     "str"
+    ],
+    "[].key_classification": [
+     "str"
+    ],
+    "[].key_curve": [
+     "str"
+    ],
+    "[].key_detail": [
+     "str"
+    ],
+    "[].key_size": [
+     "int"
+    ],
+    "[].last_renewal_attempt": [
+     "dict"
+    ],
+    "[].last_renewal_attempt.attempted_at": [
+     "str"
+    ],
+    "[].last_renewal_attempt.ca_failure": [
+     "str"
+    ],
+    "[].last_renewal_attempt.error": [
+     "str"
+    ],
+    "[].last_renewal_attempt.hint": [
+     "str"
+    ],
+    "[].last_renewal_attempt.outcome": [
      "str"
     ],
     "[].latest_issuance": [
@@ -770,6 +1023,9 @@
     ],
     "[].needs_renewal": [
      "bool"
+    ],
+    "[].not_before": [
+     "str"
     ],
     "[].notes": [
      "str"
@@ -824,6 +1080,9 @@
     ],
     "[].seconds_left": [
      "int"
+    ],
+    "[].staging": [
+     "bool"
     ],
     "[].storage_warning": [
      "null"
@@ -919,14 +1178,44 @@
     "expiry_date": [
      "str"
     ],
+    "expiry_status": [
+     "str"
+    ],
     "external": [
      "bool"
+    ],
+    "host": [
+     "str"
     ],
     "imported_at": [
      "str"
     ],
+    "ip_address": [
+     "null"
+    ],
+    "key_algorithm": [
+     "str"
+    ],
+    "key_classification": [
+     "str"
+    ],
+    "key_curve": [
+     "str"
+    ],
+    "key_detail": [
+     "str"
+    ],
+    "key_size": [
+     "int"
+    ],
+    "last_renewal_attempt": [
+     "null"
+    ],
     "needs_renewal": [
      "bool"
+    ],
+    "not_before": [
+     "str"
     ],
     "notes": [
      "str"
@@ -978,6 +1267,9 @@
     ],
     "seconds_left": [
      "int"
+    ],
+    "staging": [
+     "bool"
     ],
     "storage_warning": [
      "null"
@@ -1200,6 +1492,12 @@
     "jobs[]": [
      "dict"
     ],
+    "jobs[].ca_failure": [
+     "null"
+    ],
+    "jobs[].ca_provider": [
+     "str"
+    ],
     "jobs[].domain": [
      "str"
     ],
@@ -1210,6 +1508,9 @@
      "null"
     ],
     "jobs[].finished_at": [
+     "null"
+    ],
+    "jobs[].hint": [
      "null"
     ],
     "jobs[].job_id": [
@@ -1237,6 +1538,12 @@
     ".": [
      "dict"
     ],
+    "ca_failure": [
+     "null"
+    ],
+    "ca_provider": [
+     "str"
+    ],
     "domain": [
      "str"
     ],
@@ -1244,10 +1551,13 @@
      "str"
     ],
     "error_code": [
-     "null"
+     "str"
     ],
     "finished_at": [
      "str"
+    ],
+    "hint": [
+     "null"
     ],
     "job_id": [
      "str"
@@ -1269,6 +1579,12 @@
     ],
     "result.duration": [
      "number"
+    ],
+    "result.host": [
+     "str"
+    ],
+    "result.ip_address": [
+     "null"
     ],
     "result.staging": [
      "bool"
@@ -1333,6 +1649,9 @@
     "certificates[].days_valid": [
      "int"
     ],
+    "certificates[].elliptic_curve": [
+     "null"
+    ],
     "certificates[].email": [
      "str"
     ],
@@ -1346,6 +1665,12 @@
      "str"
     ],
     "certificates[].identifier": [
+     "str"
+    ],
+    "certificates[].key_size": [
+     "int"
+    ],
+    "certificates[].key_type": [
      "str"
     ],
     "certificates[].key_usage": [
@@ -1383,6 +1708,9 @@
     ],
     "certificates[].state": [
      "str"
+    ],
+    "certificates[].subject_alt_names": [
+     "list"
     ],
     "certificates[].superseded_at": [
      "str"
@@ -1427,6 +1755,9 @@
     "days_valid": [
      "int"
     ],
+    "elliptic_curve": [
+     "null"
+    ],
     "email": [
      "str"
     ],
@@ -1440,6 +1771,12 @@
      "str"
     ],
     "identifier": [
+     "str"
+    ],
+    "key_size": [
+     "int"
+    ],
+    "key_type": [
      "str"
     ],
     "key_usage": [
@@ -1477,6 +1814,9 @@
     ],
     "state": [
      "str"
+    ],
+    "subject_alt_names": [
+     "list"
     ],
     "superseded_at": [
      "str"
@@ -1942,6 +2282,18 @@
     "[].description": [
      "str"
     ],
+    "[].last_check": [
+     "dict"
+    ],
+    "[].last_check.at": [
+     "null"
+    ],
+    "[].last_check.outcome": [
+     "str"
+    ],
+    "[].last_check.reason": [
+     "null"
+    ],
     "[].name": [
      "str"
     ],
@@ -1966,6 +2318,18 @@
     ],
     "[].description": [
      "str"
+    ],
+    "[].last_check": [
+     "dict"
+    ],
+    "[].last_check.at": [
+     "null"
+    ],
+    "[].last_check.outcome": [
+     "str"
+    ],
+    "[].last_check.reason": [
+     "null"
     ],
     "[].name": [
      "str"
@@ -1992,10 +2356,50 @@
     "[].description": [
      "str"
     ],
+    "[].last_check": [
+     "dict"
+    ],
+    "[].last_check.at": [
+     "null"
+    ],
+    "[].last_check.outcome": [
+     "str"
+    ],
+    "[].last_check.reason": [
+     "null"
+    ],
     "[].name": [
      "str"
     ],
     "[].provider": [
+     "str"
+    ]
+   }
+  },
+  "GET /api/dns/providers": {
+   "200": {
+    ".": [
+     "dict"
+    ],
+    "certbot_answered": [
+     "bool"
+    ],
+    "checked_at": [
+     "str"
+    ],
+    "providers": [
+     "list"
+    ],
+    "providers[]": [
+     "dict"
+    ],
+    "providers[].available": [
+     "bool"
+    ],
+    "providers[].plugin": [
+     "str"
+    ],
+    "providers[].provider": [
      "str"
     ]
    }
@@ -2057,6 +2461,36 @@
     "certificates[]": [
      "dict"
     ],
+    "certificates[].chain_cas": [
+     "list"
+    ],
+    "certificates[].chain_cas[]": [
+     "dict"
+    ],
+    "certificates[].chain_cas[].fingerprint_sha256": [
+     "str"
+    ],
+    "certificates[].chain_cas[].issuer_cn": [
+     "str"
+    ],
+    "certificates[].chain_cas[].key": [
+     "dict"
+    ],
+    "certificates[].chain_cas[].key.curve": [
+     "str"
+    ],
+    "certificates[].chain_cas[].key.size": [
+     "int"
+    ],
+    "certificates[].chain_cas[].key.type": [
+     "str"
+    ],
+    "certificates[].chain_cas[].subject_cn": [
+     "str"
+    ],
+    "certificates[].chain_cas[].under_public_root": [
+     "bool"
+    ],
     "certificates[].days_until_expiry": [
      "int"
     ],
@@ -2115,7 +2549,7 @@
      "bool"
     ],
     "certificates[].managed_domain": [
-     "null"
+     "str"
     ],
     "certificates[].not_after": [
      "str"
@@ -2173,6 +2607,12 @@
     ],
     "summary.by_source": [
      "dict"
+    ],
+    "summary.by_source.imported": [
+     "int"
+    ],
+    "summary.by_source.issued": [
+     "int"
     ],
     "summary.by_source.probed": [
      "int"
@@ -2386,6 +2826,9 @@
     "assets[]": [
      "dict"
     ],
+    "assets[].chrome_p256_ca_note": [
+     "str"
+    ],
     "assets[].classification": [
      "str"
     ],
@@ -2413,8 +2856,20 @@
     "assets[].managed": [
      "bool"
     ],
+    "assets[].name": [
+     "str"
+    ],
     "assets[].not_after": [
      "str"
+    ],
+    "assets[].p256_ca_in_chain": [
+     "list"
+    ],
+    "assets[].p256_ca_in_chain[]": [
+     "str"
+    ],
+    "assets[].p256_ca_private": [
+     "bool"
     ],
     "assets[].quantum_vulnerable": [
      "bool"
@@ -2461,8 +2916,23 @@
     "by_signature_algorithm.*": [
      "int"
     ],
+    "chrome_p256_ca": [
+     "int"
+    ],
+    "chrome_p256_ca_cutoff": [
+     "str"
+    ],
+    "chrome_p256_ca_private": [
+     "int"
+    ],
+    "chrome_p256_ca_unknown": [
+     "int"
+    ],
     "generated_at": [
      "str"
+    ],
+    "quantum_vulnerability_unknown": [
+     "int"
     ],
     "quantum_vulnerable": [
      "int"
@@ -2515,6 +2985,9 @@
     ],
     "summary.total": [
      "int"
+    ],
+    "summary.tracked": [
+     "int"
     ]
    }
   },
@@ -2545,6 +3018,9 @@
      "int"
     ],
     "summary.total": [
+     "int"
+    ],
+    "summary.tracked": [
      "int"
     ]
    }
@@ -2697,6 +3173,15 @@
     ],
     "auto_renew": [
      "bool"
+    ],
+    "client_cert_elliptic_curve": [
+     "str"
+    ],
+    "client_cert_key_size": [
+     "int"
+    ],
+    "client_cert_key_type": [
+     "str"
     ],
     "cloudflare_token": [
      "str"
@@ -3240,6 +3725,9 @@
     "defaults": [
      "dict"
     ],
+    "defaults.acme": [
+     "int"
+    ],
     "defaults.certificate_batch": [
      "int"
     ],
@@ -3275,6 +3763,9 @@
     ],
     "limits": [
      "dict"
+    ],
+    "limits.acme": [
+     "int"
     ],
     "limits.certificate_batch": [
      "int"
@@ -3429,6 +3920,34 @@
     ]
    }
   },
+  "GET /api/web/settings/ca-account-checks": {
+   "200": {
+    ".": [
+     "list"
+    ],
+    "[]": [
+     "dict"
+    ],
+    "[].account_id": [
+     "str"
+    ],
+    "[].last_check": [
+     "dict"
+    ],
+    "[].last_check.at": [
+     "null"
+    ],
+    "[].last_check.outcome": [
+     "str"
+    ],
+    "[].last_check.reason": [
+     "null"
+    ],
+    "[].provider": [
+     "str"
+    ]
+   }
+  },
   "GET /api/web/update-check": {
    "200": {
     ".": [
@@ -3452,6 +3971,75 @@
    "200": {
     ".": [
      "list"
+    ]
+   }
+  },
+  "PATCH /api/acme/server": {
+   "200": {
+    ".": [
+     "dict"
+    ],
+    "allow_http": [
+     "bool"
+    ],
+    "allowed_identifiers": [
+     "list"
+    ],
+    "allowed_identifiers[]": [
+     "str"
+    ],
+    "directory_url": [
+     "str"
+    ],
+    "eab_keys": [
+     "list"
+    ],
+    "eab_keys[]": [
+     "dict"
+    ],
+    "eab_keys[].accounts": [
+     "int"
+    ],
+    "eab_keys[].allowed_identifiers": [
+     "list"
+    ],
+    "eab_keys[].allowed_identifiers[]": [
+     "str"
+    ],
+    "eab_keys[].created_at": [
+     "str"
+    ],
+    "eab_keys[].disabled": [
+     "bool"
+    ],
+    "eab_keys[].kid": [
+     "str"
+    ],
+    "eab_keys[].note": [
+     "str"
+    ],
+    "eab_required": [
+     "bool"
+    ],
+    "enabled": [
+     "bool"
+    ],
+    "validity_days": [
+     "int"
+    ]
+   },
+   "400": {
+    ".": [
+     "dict"
+    ],
+    "errors": [
+     "dict"
+    ],
+    "errors.enabled": [
+     "str"
+    ],
+    "message": [
+     "str"
     ]
    }
   },
@@ -3549,6 +4137,155 @@
     ]
    }
   },
+  "POST /api/acme/accounts/<X>/deactivate": {
+   "200": {
+    ".": [
+     "dict"
+    ],
+    "certificates": [
+     "int"
+    ],
+    "contact": [
+     "list"
+    ],
+    "contact[]": [
+     "str"
+    ],
+    "created_at": [
+     "str"
+    ],
+    "eab_kid": [
+     "str"
+    ],
+    "id": [
+     "str"
+    ],
+    "orders": [
+     "int"
+    ],
+    "status": [
+     "str"
+    ]
+   },
+   "404": {
+    ".": [
+     "dict"
+    ],
+    "code": [
+     "str"
+    ],
+    "error": [
+     "str"
+    ]
+   }
+  },
+  "POST /api/acme/certificates/<X>/revoke": {
+   "200": {
+    ".": [
+     "dict"
+    ],
+    "account_id": [
+     "str"
+    ],
+    "created_at": [
+     "str"
+    ],
+    "eab_kid": [
+     "str"
+    ],
+    "id": [
+     "str"
+    ],
+    "names": [
+     "list"
+    ],
+    "names[]": [
+     "str"
+    ],
+    "not_after": [
+     "str"
+    ],
+    "revocation_reason": [
+     "str"
+    ],
+    "revoked_at": [
+     "str"
+    ],
+    "serial": [
+     "str"
+    ],
+    "status": [
+     "str"
+    ]
+   },
+   "404": {
+    ".": [
+     "dict"
+    ],
+    "code": [
+     "str"
+    ],
+    "error": [
+     "str"
+    ]
+   },
+   "409": {
+    ".": [
+     "dict"
+    ],
+    "code": [
+     "str"
+    ],
+    "error": [
+     "str"
+    ]
+   }
+  },
+  "POST /api/acme/eab-keys": {
+   "201": {
+    ".": [
+     "dict"
+    ],
+    "accounts": [
+     "int"
+    ],
+    "allowed_identifiers": [
+     "list"
+    ],
+    "allowed_identifiers[]": [
+     "str"
+    ],
+    "created_at": [
+     "str"
+    ],
+    "disabled": [
+     "bool"
+    ],
+    "hmac_key": [
+     "str"
+    ],
+    "kid": [
+     "str"
+    ],
+    "note": [
+     "str"
+    ]
+   },
+   "409": {
+    ".": [
+     "dict"
+    ],
+    "code": [
+     "str"
+    ],
+    "error": [
+     "str"
+    ],
+    "field": [
+     "str"
+    ]
+   }
+  },
   "POST /api/auth/config": {
    "200": {
     ".": [
@@ -3621,6 +4358,9 @@
      "dict"
     ],
     "error": [
+     "str"
+    ],
+    "field": [
      "str"
     ]
    }
@@ -4112,6 +4852,12 @@
     "duration": [
      "number"
     ],
+    "host": [
+     "str"
+    ],
+    "ip_address": [
+     "null"
+    ],
     "message": [
      "str"
     ]
@@ -4392,6 +5138,9 @@
     "metadata.days_valid": [
      "int"
     ],
+    "metadata.elliptic_curve": [
+     "null"
+    ],
     "metadata.email": [
      "str"
     ],
@@ -4405,6 +5154,12 @@
      "str"
     ],
     "metadata.identifier": [
+     "str"
+    ],
+    "metadata.key_size": [
+     "int"
+    ],
+    "metadata.key_type": [
      "str"
     ],
     "metadata.key_usage": [
@@ -4442,6 +5197,9 @@
     ],
     "metadata.state": [
      "str"
+    ],
+    "metadata.subject_alt_names": [
+     "list"
     ],
     "metadata.type": [
      "str"
@@ -4632,6 +5390,9 @@
     "metadata.days_valid": [
      "int"
     ],
+    "metadata.elliptic_curve": [
+     "null"
+    ],
     "metadata.email": [
      "str"
     ],
@@ -4645,6 +5406,12 @@
      "str"
     ],
     "metadata.identifier": [
+     "str"
+    ],
+    "metadata.key_size": [
+     "int"
+    ],
+    "metadata.key_type": [
      "str"
     ],
     "metadata.key_usage": [
@@ -4682,6 +5449,9 @@
     ],
     "metadata.state": [
      "str"
+    ],
+    "metadata.subject_alt_names": [
+     "list"
     ],
     "metadata.type": [
      "str"
@@ -4914,6 +5684,65 @@
    "400": {
     ".": [
      "dict"
+    ],
+    "error": [
+     "str"
+    ]
+   },
+   "422": {
+    ".": [
+     "dict"
+    ],
+    "code": [
+     "str"
+    ],
+    "error": [
+     "str"
+    ],
+    "last_check": [
+     "dict"
+    ],
+    "last_check.at": [
+     "str"
+    ],
+    "last_check.outcome": [
+     "str"
+    ],
+    "last_check.reason": [
+     "str"
+    ]
+   }
+  },
+  "POST /api/dns/<X>/accounts/<X>/check": {
+   "200": {
+    ".": [
+     "dict"
+    ],
+    "account_id": [
+     "str"
+    ],
+    "last_check": [
+     "dict"
+    ],
+    "last_check.at": [
+     "str"
+    ],
+    "last_check.outcome": [
+     "str"
+    ],
+    "last_check.reason": [
+     "str"
+    ],
+    "provider": [
+     "str"
+    ]
+   },
+   "404": {
+    ".": [
+     "dict"
+    ],
+    "code": [
+     "str"
     ],
     "error": [
      "str"
@@ -5362,8 +6191,23 @@
     "chain[].issuer_cn": [
      "str"
     ],
+    "chain[].key": [
+     "dict"
+    ],
+    "chain[].key.curve": [
+     "str"
+    ],
+    "chain[].key.size": [
+     "int"
+    ],
+    "chain[].key.type": [
+     "str"
+    ],
     "chain[].subject_cn": [
      "str"
+    ],
+    "chain[].under_public_root": [
+     "bool"
     ],
     "chain_available": [
      "bool"
@@ -5451,6 +6295,9 @@
     ],
     "message": [
      "str"
+    ],
+    "not_in_effect": [
+     "list"
     ]
    }
   },
@@ -5634,6 +6481,39 @@
     ]
    }
   },
+  "POST /api/web/settings/ca-providers/<X>/accounts/<X>/check": {
+   "200": {
+    ".": [
+     "dict"
+    ],
+    "account_id": [
+     "str"
+    ],
+    "last_check": [
+     "dict"
+    ],
+    "last_check.at": [
+     "str"
+    ],
+    "last_check.outcome": [
+     "str"
+    ],
+    "last_check.reason": [
+     "str"
+    ],
+    "provider": [
+     "str"
+    ]
+   },
+   "404": {
+    ".": [
+     "dict"
+    ],
+    "error": [
+     "str"
+    ]
+   }
+  },
   "PUT /api/certificates/<X>/auto-renew": {
    "200": {
     ".": [
@@ -5715,6 +6595,18 @@
     ".": [
      "dict"
     ],
+    "last_check": [
+     "dict"
+    ],
+    "last_check.at": [
+     "str"
+    ],
+    "last_check.outcome": [
+     "str"
+    ],
+    "last_check.reason": [
+     "str"
+    ],
     "message": [
      "str"
     ],
@@ -5733,6 +6625,9 @@
     ],
     "limits": [
      "dict"
+    ],
+    "limits.acme": [
+     "int"
     ],
     "limits.certificate_batch": [
      "int"
@@ -5803,6 +6698,12 @@
   "GET /api/certificates/<X>/dns-alias-check": [
    "checks[].found_targets"
   ],
+  "GET /api/client-certs": [
+   "certificates[].subject_alt_names"
+  ],
+  "GET /api/client-certs/<X>": [
+   "subject_alt_names"
+  ],
   "GET /api/deploy/pending": [
    "."
   ],
@@ -5845,12 +6746,21 @@
   "POST /api/certificates/reissue-keyless": [
    "refused"
   ],
+  "POST /api/client-certs/<X>/renew": [
+   "metadata.subject_alt_names"
+  ],
+  "POST /api/client-certs/create": [
+   "metadata.subject_alt_names"
+  ],
   "POST /api/inventory/scan": [
    "domain_health.results",
    "domain_registration.results"
   ],
   "POST /api/probe": [
    "revocation.attempts"
+  ],
+  "POST /api/settings": [
+   "not_in_effect"
   ]
  }
 }

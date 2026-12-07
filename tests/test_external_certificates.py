@@ -20,6 +20,7 @@ from cryptography.hazmat.primitives.asymmetric import ec, ed25519, rsa
 
 from modules.core.cert_service import CertificateNamesTaken
 from modules.core.certificates import DomainOperationInProgress, ExternalCertificate
+from tests.contract_world import readers_done, write_record
 from tests.test_certificate_import import make_bundle
 
 pytestmark = pytest.mark.unit
@@ -62,7 +63,7 @@ def instance(tmp_path, monkeypatch):
 
     bus.publish = recording_publish
     return SimpleNamespace(
-        app=app, managers=managers, certs=certs, shell=shell, client=client,
+        app=app, container=container, managers=managers, certs=certs, shell=shell, client=client,
         headers=headers, cert_root=tmp_path / 'certificates', published=published,
         post=lambda data: client.post('/api/certificates/import', json=data, headers=headers))
 
@@ -170,10 +171,12 @@ def test_auto_renew_on_is_refused_with_external_and_off_is_accepted(instance):
 
 
 @pytest.mark.parametrize('case,accepted', [
-    ('rsa-1024', False), ('ed25519', False), ('ip-san', False),
+    ('rsa-1024', False), ('ed25519', False), ('ip-san', True),
     ('rsa-4096', True), ('p-521', True), ('wildcard', True),
 ])
 def test_what_an_external_certificate_may_be(instance, case, accepted):
+    # An IP address beside a DNS name is accepted since #1538; see
+    # test_an_external_certificate_takes_any_additional_name.py.
     import ipaddress
     options = {
         'rsa-1024': {'key': rsa.generate_private_key(65537, 1024)},
@@ -313,7 +316,8 @@ def _lose(instance, record):
     """Lose one of the two records that say "external"."""
     if record == 'metadata':
         # A metadata file that does not parse is quarantined and read back empty.
-        (instance.cert_root / EXT / 'metadata.json').write_text('{not json')
+        readers_done(instance.container)
+        write_record(instance.cert_root / EXT / 'metadata.json', '{not json')
     elif record == 'settings':
         instance.managers['settings'].update(
             lambda s: s.update(domains=[d for d in s.get('domains', [])
@@ -798,10 +802,11 @@ def test_either_record_of_the_marker_protects_its_names(instance, lost):
 
 def test_an_unreadable_external_certificate_keeps_its_own_name_and_blocks_nothing_else(instance, caplog):
     import_external(instance)
+    readers_done(instance.container)
     (instance.cert_root / EXT / 'cert.pem').write_text('not a certificate')
     stored = metadata(instance, EXT)
     stored.pop('san_domains')
-    (instance.cert_root / EXT / 'metadata.json').write_text(json.dumps(stored))
+    write_record(instance.cert_root / EXT / 'metadata.json', json.dumps(stored))
     _prepare_create(instance, 'free.example.com')
     _prepare_create(instance, 'new.example.com', (EXT_SAN,))
     assert 'could not be read' in caplog.text

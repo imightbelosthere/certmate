@@ -4,8 +4,8 @@ Every environment variable CertMate reads, its default, and what it changes. Eve
 
 | Variable           | Required | Default        | Description                         |
 | ------------------ | -------- | -------------- | ----------------------------------- |
-| `API_BEARER_TOKEN`      |          | auto-generated | Bearer token for API authentication |
-| `API_BEARER_TOKEN_FILE` |          | -              | Path to a file containing the API bearer token (takes precedence over `API_BEARER_TOKEN`) |
+| `API_BEARER_TOKEN`      |          | auto-generated | The API Bearer Token: full admin access to the API |
+| `API_BEARER_TOKEN_FILE` |          | -              | Path to a file containing the API Bearer Token (takes precedence over `API_BEARER_TOKEN`) |
 | `SECRET_KEY`            |          | auto-generated | Flask secret key for sessions       |
 | `SECRET_KEY_FILE`       |          | -              | Path to a file containing the Flask secret key (takes precedence over `SECRET_KEY`). **If set and unreadable or empty, CertMate refuses to start** rather than inventing one: a secret that failed to mount is a configuration error, and a fresh key would sign out every user on every restart |
 | `PORT`             |          | `8000`         | Server port (honoured by the container entrypoint) |
@@ -61,8 +61,44 @@ with the new values and send `POST /api/client-certs/ca/reset` without a
 | `CERTMATE_CLIENT_CA_ORGANIZATION`        |          | `CertMate`              | Organisation (`O`) of the client CA |
 | `CERTMATE_CLIENT_CA_ORGANIZATIONAL_UNIT` |          | `Certificate Authority` | Organisational unit (`OU`) of the client CA |
 | `CERTMATE_CLIENT_CA_COMMON_NAME`         |          | `CertMate CA`           | Common name (`CN`) of the client CA: the issuer name every client certificate shows |
-| `CERTMATE_CLIENT_CERT_DEFAULT_COUNTRY`   |          | `CH`                    | Country of a client certificate issued without one: a create request that leaves it out, every CSV batch row, and every renewal. A value in the request wins. Not a two-letter code: the instance refuses to start, naming the variable |
+| `CERTMATE_CLIENT_CA_KEY_ALGORITHM`       |          | `rsa-4096`              | Key of the client CA: `rsa-4096`, `ecdsa-p256`, `ecdsa-p384`, or the post-quantum `ml-dsa-44`, `ml-dsa-65`, `ml-dsa-87` ([post-quantum](./post-quantum.md)). Read only when the CA is created, like the subject: an existing CA keeps its key. A P-384 CA signs with SHA-384. Anything else: the instance refuses to start, naming the variable |
+| `CERTMATE_ACME_CA_KEY_ALGORITHM`         |          | `rsa-4096`              | Key of the [ACME server](./acme-server.md)'s root, with the same values as `CERTMATE_CLIENT_CA_KEY_ALGORITHM`. Read only when the root is created, on its first issuance: an existing root keeps its key. An ML-DSA root signs with ML-DSA, and only clients and relying parties with ML-DSA support accept what it signs ([which clients](./acme-server.md#post-quantum-certificates)). Anything else: the instance refuses to start, naming the variable |
+| `CERTMATE_CLIENT_CERT_DEFAULT_COUNTRY`   |          | `CH`                    | Country of a client certificate issued without one: a create request that leaves it out or blank, and a CSV batch row without it. A value in the request wins, and a renewal keeps the country the certificate was issued with. Not a two-letter code: the instance refuses to start, naming the variable |
 | `CERTMATE_CLIENT_CERT_DEFAULT_STATE`     |          | `Switzerland`           | State or province of a client certificate issued without one, in the same cases |
+| `CERTMATE_CLIENT_CERT_DEFAULT_ORGANIZATION` |       | `CertMate`              | Organisation (`O`) of a client certificate issued without one, in the same cases. It is also what the Organization field of the create form starts with. More than 64 characters: the instance refuses to start |
+| `CERTMATE_CLIENT_CERT_DEFAULT_ORGANIZATIONAL_UNIT` |  | `Users`              | Organisational unit (`OU`) of a client certificate issued without one, in the same cases. The create form has no unit field, so this is the unit every certificate created from the UI carries. More than 64 characters: the instance refuses to start |
+
+The `CERTMATE_CLIENT_CA_*` variables name the **CA**; the
+`CERTMATE_CLIENT_CERT_DEFAULT_*` ones fill in the **certificates it signs**.
+They are separate on purpose: an organisation usually signs its staff's
+certificates as itself (`O`) and per department (`OU`), while the CA is named
+once, often `OU=Certificate Authority`.
+
+### The key of a client certificate
+
+The key CertMate generates for a client certificate is chosen per certificate
+(`key_type` with `key_size` or `elliptic_curve` on `POST
+/api/client-certs/create`, or the Key list of the create form), with the values
+server certificates take: RSA 2048, 3072 or 4096, ECDSA P-256 or P-384. A
+certificate that names none gets the default in Settings, General, Client
+Certificate Key, stored as `client_cert_key_type`, `client_cert_key_size` and
+`client_cert_elliptic_curve`: RSA 2048, what every client certificate had
+before, until it is changed. A CSV batch takes the default too.
+
+A renewal generates a new key of the same kind as the certificate it replaces,
+whatever the default says by then. A certificate issued before the key was
+recorded is renewed with the kind of key its certificate has. An ECDSA
+certificate carries the `digitalSignature` key usage alone: `keyEncipherment`
+is an RSA operation.
+
+CertMate does not generate an ML-DSA key. A certificate issued from a CSR has
+the device's key, and an ML-DSA key there (ML-DSA-44, 65 or 87) is accepted and
+named in the record as `ml-dsa-44`, `ml-dsa-65` or `ml-dsa-87`, with the
+`digitalSignature` key usage alone ([post-quantum](./post-quantum.md)).
+
+With a CSR (`generate_key` false) the key is the device's, and a key option
+beside it is refused with 400. EAP-TLS in WPA3-Enterprise 192-bit mode, for
+example, needs ECDSA P-384 or RSA 3072 and up.
 
 ## Timing and diagnostics
 

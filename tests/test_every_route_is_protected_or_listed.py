@@ -50,6 +50,57 @@ PUBLIC_ROUTES = {
     '/api/ocsp/status/<int:serial_number>':
         'OCSP status is queried by TLS clients validating a certificate this '
         'instance issued. Same reason as the CRL.',
+    # The ACME server (#476): RFC 8555 authenticates every POST with a JWS
+    # signed by the account key, so a CertMate role would be a second, foreign
+    # credential no ACME client can present. All of them answer 404 until
+    # acme_server.enabled is set.
+    '/acme/directory':
+        'ACME directory: the one URL an ACME client is configured with, read '
+        'before it has any key or account. RFC 8555 section 7.1.1.',
+    '/acme/new-nonce':
+        'Issues the replay nonce a client must have before its first signed '
+        'request, so it cannot require one. RFC 8555 section 7.2.',
+    '/acme/new-account':
+        'Account creation is authenticated by the JWS over the new key and by '
+        'the External Account Binding an admin issued, not by a session.',
+    '/acme/account/<account_id>':
+        'An ACME account resource; every request to it is a JWS the server '
+        'verifies against that account key (acme_jws.verify_request).',
+    '/acme/account/<account_id>/orders':
+        'The orders list of an ACME account, read with a POST-as-GET JWS '
+        'signed by that account key.',
+    '/acme/key-change':
+        'ACME key rollover: a JWS by the old account key around one by the '
+        'new key, both verified. RFC 8555 section 7.3.5.',
+    '/acme/new-order':
+        'ACME order creation, a JWS signed by the account key; the names are '
+        'held to that account\'s EAB key before anything else happens.',
+    '/acme/order/<order_id>':
+        'An ACME order, read with a POST-as-GET JWS by the account that owns it.',
+    '/acme/authz/<authz_id>':
+        'An ACME authorization, read or deactivated with a JWS by the account '
+        'that owns it.',
+    '/acme/chall/<challenge_id>':
+        'An ACME challenge, answered with a JWS by the account that owns it; '
+        'the http-01 check that follows goes through the address guard.',
+    '/acme/order/<order_id>/finalize':
+        'ACME finalize: a JWS by the account that owns the order, carrying a '
+        'CSR checked against the order before anything is signed.',
+    '/acme/cert/<certificate_id>':
+        'An issued ACME certificate, read with a POST-as-GET JWS by the '
+        'account that ordered it.',
+    '/acme/revoke-cert':
+        'ACME revocation: a JWS by the ordering account or by the key of the '
+        'certificate itself. RFC 8555 section 7.6.',
+    '/acme/renewal-info/<cert_id>':
+        'ACME Renewal Information: a plain GET by certificate identifier, as '
+        'RFC 9773 section 4.1 defines it; it says only when to renew.',
+    '/acme/root':
+        'The ACME root, public material a relying party installs to trust '
+        'what this server issues. Same reason as the client CA certificate.',
+    '/acme/crl':
+        'The ACME CA\'s revocation list, fetched by relying parties that have '
+        'no account here. Same reason as the client CA\'s CRL.',
     '/api/client-certs/ca':
         'The CA certificate a relying party must trust to verify the client '
         'certificates this instance issues. Same reason as the CRL next to '

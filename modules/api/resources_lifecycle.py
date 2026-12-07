@@ -18,6 +18,9 @@ from ..core.certificates import (
     CREATION_FAILED, DomainOperationInProgress, ExternalCertificate, MetadataWriteFailed,
     MetadataWriteRefused,
 )
+from ..core.failure_hints import certbot_hint as _certbot_hint
+from ..core.failure_hints import renewal_failure as _renewal_failure
+from ..core.failure_hints import with_previous_kept as _with_previous_kept
 from ..core.utils import classify_renewal_error
 from .path_validation import validate_domain_path as _validate_domain_path
 from .resource_context import (
@@ -48,7 +51,7 @@ def _auto_renew_failure(error):
     return {'error': message, 'code': 'AUTO_RENEW_UPDATE_FAILED'}, 500
 
 
-def _submit(ctx, operation, domain, fn):
+def _submit(ctx, operation, domain, fn, explain=None, ca_provider=None):
     """Hand the blocking half to the executor, or say no.
 
     The queue is bounded: two workers with an unbounded queue turned a retry
@@ -61,7 +64,8 @@ def _submit(ctx, operation, domain, fn):
     complexity budget.
     """
     try:
-        job_id = ctx.cert_executor.submit(operation, domain, fn)
+        job_id = ctx.cert_executor.submit(operation, domain, fn, explain=explain,
+                                          ca_provider=ca_provider)
     except IssuanceQueueFull as e:
         return {
             'code': 'ISSUANCE_QUEUE_FULL',
@@ -94,6 +98,14 @@ def _configuration_hint(error_msg: str):
     if 'ca provider' in lowered and 'not configured' in lowered:
         return ('Configure that CA under Settings > Certificate Authority '
                 'providers, or request a CA that is already configured.')
+    # The missing contact email also says "not configured", and collected the
+    # DNS hint below: measured on a fresh install, the first create a reader
+    # makes without the first-run screen sent them to DNS credentials that
+    # were fine.
+    if 'email not configured' in lowered:
+        return ('Set a contact email: on the CA account under Settings > CA, '
+                'or for the whole instance (the first-run screen asks for it, '
+                'or `email` in POST /api/settings).')
     if 'not configured' in lowered:
         return ('Check your DNS provider settings and ensure credentials are '
                 'properly configured.')
@@ -107,37 +119,6 @@ def _configuration_hint(error_msg: str):
 #: Certificate creation failed: ..." for every certbot failure. Imported, so
 #: the two cannot drift apart.
 _CREATION_PREFIX = CREATION_FAILED + ': '
-
-
-def _certbot_hint(error_msg: str) -> str:
-    """The same, for a failure certbot reported.
-
-    Rate limits are tested first, and with `is_acme_rate_limit` rather than
-    the substring `rate limit`. The substring matched none of the markers the
-    CA actually sends: `urn:ietf:params:acme:error:rateLimited` has no space
-    in it, and `too many certificates already issued` does not contain the
-    words at all. Measured before this, on real refusals:
-
-        rateLimited: too many certificates -> "Check DNS provider credentials"
-        too many certificates (5) issued   -> "Check DNS provider credentials"
-        too many failed authorizations     -> "DNS provider authentication
-                                               failed. Verify your API
-                                               credentials in settings."
-
-    The third is the one that decided the order. It contains "auth", so it
-    reached the authentication branch and told an operator to go and rotate
-    credentials that were working, about a refusal that retrying makes worse.
-    """
-    from ..core.utils import is_acme_rate_limit
-
-    if is_acme_rate_limit(error_msg):
-        return "You've hit the certificate authority's rate limit. Wait before trying again."
-    lowered = (error_msg or '').lower()
-    if 'unauthorized' in lowered or 'auth' in lowered:
-        return 'DNS provider authentication failed. Verify your API credentials in settings.'
-    if 'timeout' in lowered:
-        return 'DNS propagation timed out. Try increasing DNS propagation time in settings.'
-    return 'Check DNS provider credentials and ensure DNS records can be created.'
 
 
 #: The reissue path's own prefix. A reissue runs the create machinery, so the
@@ -159,11 +140,44 @@ def _prefixed(prefix: str, error_msg: str) -> str:
     return prefix + error_msg
 
 
-def _creation_failure(error_msg: str):
-    """The error body for a certbot failure, prefixed exactly once."""
+def _creation_failure(error_msg: str, challenge_type: str | None = None, fallback: bool = True):
+    """The error body for a certbot failure, prefixed exactly once. A job
+    passes fallback=False: see `_certbot_hint`."""
     return {'code': 'CERTIFICATE_CREATION_FAILED',
             'error': _prefixed(_CREATION_PREFIX, error_msg),
-            'hint': _certbot_hint(error_msg)}
+            'hint': _certbot_hint(error_msg, challenge_type, fallback)}
+
+
+def _reissue_failure(error_msg: str, challenge_type: str | None = None, fallback: bool = True):
+    """The error body for a reissue that failed in certbot, prefixed exactly once.
+
+    The previous certificate is untouched by a failed reissue, and the hint
+    says so.
+    """
+    return {'code': 'CERTIFICATE_REISSUE_FAILED',
+            'error': _prefixed(_REISSUE_PREFIX, error_msg),
+            'hint': _with_previous_kept(_certbot_hint(error_msg, challenge_type, fallback))}
+
+
+def _renewal_challenge(ctx, domain):
+    """The challenge the certificate was issued with, else the instance
+    default: what the renewal hint falls back on when certbot's message does
+    not name one. Read before the job runs, so nothing here can raise inside
+    the worker's failure handler."""
+    try:
+        metadata = ctx.cert_service.read_metadata(domain)
+    except (OSError, ValueError):
+        metadata = None
+    challenge = metadata.get('challenge_type') if isinstance(metadata, dict) else None
+    return challenge if isinstance(challenge, str) and challenge else _requested_challenge({}, ctx.settings)
+
+
+def _requested_challenge(data, settings_manager):
+    """The challenge the request asked for, else the instance default: what the
+    hint falls back on when certbot's message does not name one (#1460)."""
+    if data.get('challenge_type'):
+        return data['challenge_type']
+    return (settings_manager.load_settings() or {}).get('challenge_type', 'dns-01')
 
 
 def create_lifecycle_resources(api, models, ctx: ApiContext) -> dict:
@@ -214,12 +228,19 @@ def create_lifecycle_resources(api, models, ctx: ApiContext) -> dict:
                         elliptic_curve=data.get('elliptic_curve'),
                         acme_profile=data.get('acme_profile'),
                         csr_pem=data.get('csr'),
+                        name=data.get('name'),
                         user=user,
                         ip_address=request.remote_addr,
                         audit_ctx=audit_ctx,
                     )
-                    return _submit(ctx, 'create', domain,
-                                   lambda: ctx.cert_service.issue_create(prepared))
+                    # The job carries the certificate's name: an IP address
+                    # becomes ip-<dashed> (#1130), and a domain its normalised
+                    # form, which is what polling and the list key on.
+                    challenge = _requested_challenge(data, ctx.settings)
+                    return _submit(ctx, 'create', prepared['domain'],
+                                   lambda: ctx.cert_service.issue_create(prepared),
+                                   explain=lambda message: _creation_failure(message, challenge, fallback=False),
+                                   ca_provider=prepared['ca_provider'])
 
                 result = ctx.cert_service.create(
                     domain=domain,
@@ -241,6 +262,9 @@ def create_lifecycle_resources(api, models, ctx: ApiContext) -> dict:
                     # key_management=external so nothing later reads the absent
                     # key as a lost one.
                     csr_pem=data.get('csr'),
+                    # A name apart from the domain (#1149): the certificate is
+                    # for `domain` and every later request takes the name.
+                    name=data.get('name'),
                     user=user,
                     ip_address=request.remote_addr,
                     audit_ctx=audit_ctx,
@@ -248,7 +272,11 @@ def create_lifecycle_resources(api, models, ctx: ApiContext) -> dict:
 
                 return {
                     'message': f'Certificate created successfully for {domain}',
-                    'domain': domain,
+                    # The name every later request takes: for an IP address the
+                    # derived ip-<dashed> (#1130), with the address beside it.
+                    'domain': result.get('domain') or domain,
+                    'ip_address': result.get('ip_address'),
+                    'host': result.get('host'),
                     'dns_provider': result.get('dns_provider'),
                     'ca_provider': result.get('ca_provider'),
                     'duration': result.get('duration')
@@ -277,7 +305,7 @@ def create_lifecycle_resources(api, models, ctx: ApiContext) -> dict:
                 return {'error': str(e), 'code': 'DOMAIN_OPERATION_IN_PROGRESS'}, 409
             except RuntimeError as e:
                 # Certbot execution errors
-                return _creation_failure(str(e)), 422
+                return _creation_failure(str(e), _requested_challenge(data, ctx.settings)), 422
             except Exception as e:
                 logger.error(f"Certificate creation failed: {str(e)}")
                 return {
@@ -306,8 +334,10 @@ def create_lifecycle_resources(api, models, ctx: ApiContext) -> dict:
                         domain=domain, user=user, ip_address=request.remote_addr,
                         audit_ctx=audit_ctx,
                     )
+                    challenge = _renewal_challenge(ctx, domain)
                     return _submit(ctx, 'renew', domain,
-                                   lambda: ctx.cert_service.issue_renew(prepared, force=force))
+                                   lambda: ctx.cert_service.issue_renew(prepared, force=force),
+                                   explain=lambda message: _renewal_failure(message, challenge))
 
                 result = ctx.cert_service.renew(
                     domain=domain, force=force,
@@ -380,6 +410,7 @@ def create_lifecycle_resources(api, models, ctx: ApiContext) -> dict:
                     dns_provider=data.get('dns_provider'),
                     account_id=data.get('account_id'),
                     ca_provider=data.get('ca_provider'),
+                    ca_account_id=data.get('ca_account_id'),
                     challenge_type=data.get('challenge_type'),
                     domain_alias=data.get('domain_alias'),
                     alias_dns_provider=data.get('alias_dns_provider'),
@@ -395,8 +426,11 @@ def create_lifecycle_resources(api, models, ctx: ApiContext) -> dict:
 
                 if _wants_async(data) and ctx.cert_executor is not None:
                     prepared = ctx.cert_service.prepare_reissue(**kwargs)
+                    challenge = _requested_challenge(data, ctx.settings)
                     return _submit(ctx, 'reissue', domain,
-                                   lambda: ctx.cert_service.issue_reissue(prepared))
+                                   lambda: ctx.cert_service.issue_reissue(prepared),
+                                   explain=lambda message: _reissue_failure(message, challenge, fallback=False),
+                                   ca_provider=prepared['ca_provider'])
 
                 result = ctx.cert_service.issue_reissue(
                     ctx.cert_service.prepare_reissue(**kwargs)
@@ -428,12 +462,7 @@ def create_lifecycle_resources(api, models, ctx: ApiContext) -> dict:
                 # problem; and the create path already prefixes its message,
                 # so a reissue that failed during issuance read "Certificate
                 # reissue failed: Certificate creation failed: ...".
-                hint = _certbot_hint(error_msg)
-                return {
-                    'code': 'CERTIFICATE_REISSUE_FAILED',
-                    'error': _prefixed(_REISSUE_PREFIX, error_msg),
-                    'hint': hint + ' The previous certificate is still in place.'
-                }, 422
+                return _reissue_failure(error_msg, _requested_challenge(data, ctx.settings)), 422
             except Exception as e:
                 # Scrub CR/LF before logging: domain comes from the URL path
                 # and a crafted value could forge log entries (CodeQL

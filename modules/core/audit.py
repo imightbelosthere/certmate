@@ -275,6 +275,74 @@ class AuditLogger:
             "before appending.", self._chain_size, size)
         self._recover_chain_state()
 
+    def _set_aside_a_torn_tail(self) -> None:
+        """Take off the chain a record that a crash cut short, and keep it beside it.
+
+        A line is committed when its newline is. A process killed in the middle
+        of an append leaves the start of a record with no newline; the next
+        append wrote straight after those bytes, so the fragment and the new
+        record became one unparseable line. That event was lost, and the
+        verifier, which reads a bad line in the middle of the file as
+        tampering, reported the chain broken from then on.
+
+        Called with the append lock held, so no other writer is mid-line: bytes
+        after the last newline belong to nobody and are cut. They are appended
+        to ``<chain>.torn`` first (evidence of what the crash interrupted), so
+        nothing is destroyed.
+        """
+        path = self.audit_chain_file
+        try:
+            size = path.stat().st_size
+        except FileNotFoundError:
+            return
+        if size == 0:
+            return
+        with open(path, 'rb') as reader:
+            reader.seek(size - 1)
+            if reader.read(1) == b'\n':
+                return
+            # Walk back to the last newline in blocks; a record is small, so this is one block.
+            block = 64 * 1024
+            start = size
+            keep = 0
+            while start > 0:
+                start = max(0, start - block)
+                reader.seek(start)
+                chunk = reader.read(min(block, size - start))
+                found = chunk.rfind(b'\n')
+                if found != -1:
+                    keep = start + found + 1
+                    break
+            reader.seek(keep)
+            fragment = reader.read()
+        try:
+            whole = json.loads(fragment)
+        except ValueError:
+            whole = None
+        if isinstance(whole, dict) and isinstance(whole.get('seq'), int) and whole.get('hash'):
+            # The write stopped between the record and its newline: the record is
+            # complete, and the next one chains from its hash. Cutting it would
+            # break the chain; the newline is what it lacks.
+            with open(path, 'ab') as handle:
+                handle.write(b'\n')
+                handle.flush()
+                os.fsync(handle.fileno())
+            self._chain_size = size + 1
+            return
+        sidecar = path.with_name(path.name + '.torn')
+        fd = os.open(str(sidecar), os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+        try:
+            os.write(fd, fragment + b'\n')
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        os.truncate(path, keep)
+        self._chain_size = keep
+        logger.warning(
+            "Audit chain ended in %d bytes with no newline (a write interrupted by a crash); "
+            "they were moved to %s and the chain continues from its last whole record.",
+            len(fragment), sidecar)
+
     def _chain_append(self, entry: Dict[str, Any]) -> None:
         """Append one audit entry to the hash chain. Best-effort and isolated:
         a chain failure must never break audit logging or the audited
@@ -291,6 +359,7 @@ class AuditLogger:
                     _lock_file(f)
                     try:
                         self._refresh_if_another_writer_appended()
+                        self._set_aside_a_torn_tail()
                         seq = self._next_seq
                         line = audit_chain.make_line(seq, entry, self._last_hash)
                         f.write(json.dumps(line, ensure_ascii=False) + '\n')
@@ -641,26 +710,37 @@ class AuditLogger:
         except Exception as e:
             logger.error(f"Failed to write audit log: {e}")
 
+    # The four lifecycle helpers below are what the client-certificate routes
+    # and the download routes call (#1511, P24). They take the resource type
+    # because a client certificate is not a server certificate: Activity offers
+    # "View certificate" for `certificate` rows, and a client certificate has no
+    # page there. `status` and `error` let a refused attempt be recorded as
+    # one, which docs/api.md promises for the lifecycle paths.
+
     def log_certificate_created(
         self,
         identifier: str,
         common_name: str,
         usage: str,
         user: Optional[str] = None,
-        ip_address: Optional[str] = None
+        ip_address: Optional[str] = None,
+        resource_type: str = 'certificate',
+        status: str = 'success',
+        error: str | None = None,
     ) -> None:
         """Log certificate creation."""
         self.log_operation(
             operation='create',
-            resource_type='certificate',
+            resource_type=resource_type,
             resource_id=identifier,
-            status='success',
+            status=status,
             details={
                 'common_name': common_name,
                 'usage': usage
             },
             user=user,
-            ip_address=ip_address
+            ip_address=ip_address,
+            error=error,
         )
 
     def log_certificate_revoked(
@@ -668,49 +748,79 @@ class AuditLogger:
         identifier: str,
         reason: str,
         user: Optional[str] = None,
-        ip_address: Optional[str] = None
+        ip_address: Optional[str] = None,
+        resource_type: str = 'certificate',
+        status: str = 'success',
+        error: str | None = None,
+        common_name: str | None = None,
     ) -> None:
         """Log certificate revocation."""
+        details: dict[str, Any] = {'reason': reason}
+        if common_name:
+            details['common_name'] = common_name
         self.log_operation(
             operation='revoke',
-            resource_type='certificate',
+            resource_type=resource_type,
             resource_id=identifier,
-            status='success',
-            details={'reason': reason},
+            status=status,
+            details=details,
             user=user,
-            ip_address=ip_address
+            ip_address=ip_address,
+            error=error,
         )
 
     def log_certificate_renewed(
         self,
         identifier: str,
         user: Optional[str] = None,
-        ip_address: Optional[str] = None
+        ip_address: Optional[str] = None,
+        resource_type: str = 'certificate',
+        status: str = 'success',
+        error: str | None = None,
+        common_name: str | None = None,
+        new_identifier: str | None = None,
     ) -> None:
-        """Log certificate renewal."""
+        """Log certificate renewal. A renewed client certificate is a new
+        one, with its own identifier: ``new_identifier`` names it."""
+        details: dict[str, Any] = {}
+        if common_name:
+            details['common_name'] = common_name
+        if new_identifier:
+            details['new_identifier'] = new_identifier
         self.log_operation(
             operation='renew',
-            resource_type='certificate',
+            resource_type=resource_type,
             resource_id=identifier,
-            status='success',
+            status=status,
+            details=details or None,
             user=user,
-            ip_address=ip_address
+            ip_address=ip_address,
+            error=error,
         )
 
     def log_certificate_downloaded(
         self,
         identifier: str,
         file_type: str,
+        key_included: bool,
         user: Optional[str] = None,
-        ip_address: Optional[str] = None
+        ip_address: Optional[str] = None,
+        resource_type: str = 'certificate',
+        common_name: str | None = None,
     ) -> None:
-        """Log certificate file download."""
+        """Log one certificate download: one request, one entry, whatever
+        the number of files in it. ``key_included`` says whether what was
+        handed over carried the private key, which is the question an
+        operator asks of this entry."""
+        details: dict[str, Any] = {'file_type': file_type, 'key_included': bool(key_included)}
+        if common_name:
+            details['common_name'] = common_name
         self.log_operation(
             operation='download',
-            resource_type='certificate',
+            resource_type=resource_type,
             resource_id=identifier,
             status='success',
-            details={'file_type': file_type},
+            details=details,
             user=user,
             ip_address=ip_address
         )
@@ -937,6 +1047,8 @@ class AuditLogger:
         operation: str,
         user: Optional[str] = None,
         ip_address: Optional[str] = None,
+        status: str = 'success',
+        error: str | None = None,
     ) -> None:
         """Log a deploy hook mutation. Hook commands themselves are NOT logged
         (they can contain secrets and risk creating an injection log line).
@@ -944,16 +1056,18 @@ class AuditLogger:
         Args:
             scope: 'global' or a domain name
             hook_id: hook identifier
-            operation: 'create' | 'update' | 'delete' | 'enable' | 'disable'
+            operation: 'create' | 'update' | 'delete' | 'enable' | 'disable' | 'test'
+            status: the outcome; a test passes only when its run did
         """
         self.log_operation(
             operation=operation,
             resource_type='deploy_hook',
             resource_id=f"{scope}:{hook_id}",
-            status='success',
+            status=status,
             details={'scope': scope},
             user=user,
             ip_address=ip_address,
+            error=error,
         )
 
     def log_authz_denied(

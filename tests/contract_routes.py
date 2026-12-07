@@ -345,6 +345,13 @@ def _walk(app, token, trace, certbot, container, seeded, report):
     call('get', '/api/web/update-check')
     call('get', '/api/web/audit-logs')
     call('get', '/api/web/logs/stream', stream=True)
+    # The CA account checks (P39). Sealed, the Let's Encrypt directory cannot be reached: a
+    # failed check, kept.
+    call('get', '/api/web/settings/ca-account-checks')
+    call('post', '/api/web/settings/ca-providers/<provider>/accounts/<account_id>/check',
+         path='/api/web/settings/ca-providers/letsencrypt/accounts/default/check')
+    call('post', '/api/web/settings/ca-providers/<provider>/accounts/<account_id>/check',
+         path='/api/web/settings/ca-providers/letsencrypt/accounts/nobody/check')         # 404
     call('post', '/api/auth/logout', client=browser, headers=origin)
     call('post', '/api/auth/config', body={'local_auth_enabled': False})
 
@@ -367,6 +374,43 @@ def _walk(app, token, trace, certbot, container, seeded, report):
     call('patch', '/api/keys/<key_id>', path='/api/keys/does-not-exist', body={'confirmed': True})
     call('delete', '/api/keys/<key_id>', path='/api/keys/does-not-exist')
 
+    # --- which DNS providers this instance can issue with (asks certbot once)
+    call('get', '/api/dns/providers')
+
+    # --- the ACME server's administration (#476): on, a key, a refusal, off
+    call('get', '/api/acme/server')
+    call('patch', '/api/acme/server', body={'enabled': True, 'allow_http': True,
+                                            'allowed_identifiers': ['*.open.walk.internal'],
+                                            'validity_days': 14})
+    call('patch', '/api/acme/server', body={'enabled': 'yes'})
+    call('post', '/api/acme/eab-keys', body={'kid': 'walk', 'allowed_identifiers': ['*.walk.internal'],
+                                             'note': 'route walk'})
+    call('post', '/api/acme/eab-keys', body={'kid': 'walk', 'allowed_identifiers': ['*.walk.internal']})
+    call('get', '/api/acme/eab-keys')
+    call('get', '/api/acme/server')
+    call('delete', '/api/acme/eab-keys/<kid>', path='/api/acme/eab-keys/walk')
+    call('delete', '/api/acme/eab-keys/<kid>', path='/api/acme/eab-keys/nobody')
+    # What the server issued: an account and a certificate written as the
+    # protocol writes them, then listed, revoked and deactivated (#476).
+    acme = container.managers['acme_server']
+    walked = acme.store.create_account('{"kty": "EC"}', 'walk-thumbprint', ['mailto:walk@walk.internal'], 'walk')
+    walk_order = acme.store.create_order(walked['id'], [{'type': 'dns', 'value': 'w.walk.internal'}],
+                                         '2099-01-01T00:00:00')
+    walk_cert = acme.store.finish_finalize(walk_order['id'], walked['id'], 'a1b2c3', ['w.walk.internal'],
+                                           '2099-01-01T00:00:00', 'not a certificate')
+    call('get', '/api/acme/certificates')
+    call('post', '/api/acme/certificates/<certificate_id>/revoke',
+         path=f"/api/acme/certificates/{walk_cert['id']}/revoke", body={'reason': 4})
+    call('post', '/api/acme/certificates/<certificate_id>/revoke',
+         path=f"/api/acme/certificates/{walk_cert['id']}/revoke", body={})
+    call('post', '/api/acme/certificates/<certificate_id>/revoke', path='/api/acme/certificates/nobody/revoke',
+         body={})
+    call('get', '/api/acme/certificates')
+    call('get', '/api/acme/accounts')
+    call('post', '/api/acme/accounts/<account_id>/deactivate', path=f"/api/acme/accounts/{walked['id']}/deactivate")
+    call('post', '/api/acme/accounts/<account_id>/deactivate', path='/api/acme/accounts/nobody/deactivate')
+    call('patch', '/api/acme/server', body={'enabled': False})
+
     # --- deprecated DNS accounts
     call('post', '/api/dns-providers/accounts',
                    body={'name': 'acct1', 'provider': 'cloudflare', 'config': {'api_token': 'x' * 24}})
@@ -378,8 +422,15 @@ def _walk(app, token, trace, certbot, container, seeded, report):
          body={'api_token': 'y' * 24})
     call('put', '/api/dns-providers/accounts/<account_id>', path='/api/dns-providers/accounts/nope',
          body={'api_token': 'y' * 24})                                                          # 404
-    call('put', '/api/dns-providers/accounts/<account_id>', path='/api/dns-providers/accounts/default',
+    # An id two providers have is ambiguous. A fresh instance has no DNS account
+    # (audit P05), so the walk makes the two it needs.
+    for provider in ('cloudflare', 'digitalocean'):
+        call('post', '/api/dns/<provider>/accounts', path=f'/api/dns/{provider}/accounts',
+             body={'account_id': 'shared', 'name': 'shared', 'config': {'api_token': 's' * 24}})
+    call('put', '/api/dns-providers/accounts/<account_id>', path='/api/dns-providers/accounts/shared',
          body={'api_token': 'y' * 24})                                                          # 409
+    for provider in ('cloudflare', 'digitalocean'):
+        call('delete', '/api/dns/<provider>/accounts/<account_id>', path=f'/api/dns/{provider}/accounts/shared')
     call('delete', '/api/dns-providers/accounts/<account_id>', path='/api/dns-providers/accounts/acct1')
     call('delete', '/api/dns-providers/accounts/<account_id>', path='/api/dns-providers/accounts/nope')
 

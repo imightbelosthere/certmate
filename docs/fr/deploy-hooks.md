@@ -1,6 +1,6 @@
 # Hooks de déploiement
 
-<!-- CERTMATE-TRANSLATED-FROM 0d31dc7a82589489 -->
+<!-- CERTMATE-TRANSLATED-FROM c9188d009c7fdde1 -->
 
 Clôture [#117](https://github.com/fabriziosalmi/certmate/issues/117).
 
@@ -112,6 +112,7 @@ Chaque invocation définit ces variables dans l'environnement du processus du ho
 | Variable | Exemple de valeur |
 |---|---|
 | `CERTMATE_DOMAIN` | `api.example.com` |
+| `CERTMATE_HOST` | `api.example.com`, où le certificat est servi : son adresse pour un certificat IP, l'hôte que nomment ses métadonnées pour un certificat nommé à part, et son nom sinon (`CERTMATE_DOMAIN` reste le nom ; depuis le contrat d'API 2.60) |
 | `CERTMATE_CERT_PATH` | `/app/certificates/api.example.com/cert.pem` |
 | `CERTMATE_KEY_PATH` | `/app/certificates/api.example.com/privkey.pem` — **non définie** pour un [certificat CSR-only](../csr-only-certificates.md), dont la clé reste sur l'appareil |
 | `CERTMATE_FULLCHAIN_PATH` | `/app/certificates/api.example.com/fullchain.pem` |
@@ -132,7 +133,7 @@ Le hook s'exécute en tant qu'utilisateur du processus CertMate (dans l'image Do
 
 Clôture [#632](https://github.com/fabriziosalmi/certmate/issues/632).
 
-Un certificat est renouvelé quand il arrive à échéance, à un moment que personne n'a choisi : le balayage de renouvellement s'exécute à 02:00 avec une heure de décalage aléatoire, et seulement pour les certificats qui passent sous le seuil cette nuit-là. Le hook s'exécutait alors immédiatement. Pour un hook qui redémarre une base de données ou recharge un équilibreur de charge, cela signifie une interruption de service à une heure imprévisible.
+Un certificat est renouvelé quand il arrive à échéance, à un moment que personne n'a choisi : le balayage de renouvellement s'exécute à 02:00 UTC avec une heure de décalage aléatoire, et seulement pour les certificats qui passent sous le seuil cette nuit-là. Le hook s'exécutait alors immédiatement. Pour un hook qui redémarre une base de données ou recharge un équilibreur de charge, cela signifie une interruption de service à une heure imprévisible.
 
 Une `window` sépare les deux. Le certificat est toujours renouvelé dès qu'il arrive à échéance — c'est dicté par l'expiration et ce n'est pas négociable — mais le **déploiement** est retenu jusqu'à la prochaine ouverture de la fenêtre.
 
@@ -224,7 +225,7 @@ Déclenche tous les hooks globaux + spécifiques au domaine qui sont activés (e
 }
 ```
 
-C'est ce qu'appelle le bouton **Run deploy hooks now** (icône de lecture, section Deployment du panneau de détail du certificat).
+C'est ce qu'appelle le bouton **Run deploy hooks** (icône de lecture, section Deployment du panneau de détail du certificat, administrateurs uniquement). Tant que les deploy hooks sont désactivés, le bouton n'est pas proposé et son infobulle indique où les activer. Quand un hook ou une cible typée échoue, le message nomme le premier élément en échec et donne la première ligne de ce qu'il a dit : le stderr d'un hook, ou la raison d'une cible ; **Settings → Deploy → Recent Executions** garde la sortie complète. Une exécution qui n'a rien exécuté (hooks désactivés, ou aucun hook ni cible pour le certificat) n'est pas inscrite dans Activity.
 
 ---
 
@@ -482,6 +483,14 @@ Un **webhook de notification** (Settings → Notifications) *annonce* un renouve
 }
 ```
 
+Ceci est la cible telle que `settings.json` la conserve, pas la requête. Le corps
+de la requête est `payload_template` avec ses espaces réservés remplis. Pour cette cible,
+tel que **Preview what would be sent** le rend avec le certificat et la clé d'exemple :
+
+```json
+{"name": "shop.example.com", "cert": "-----BEGIN CERTIFICATE-----\nEXAMPLE-CERTIFICATE\n-----END CERTIFICATE-----\n", "key": "-----BEGIN PRIVATE KEY-----\nEXAMPLE-NOT-A-REAL-KEY\n-----END PRIVATE KEY-----\n"}
+```
+
 **Dans l'UI.** Settings → Deploy → **Deploy Targets** liste toutes les cibles et permet de modifier les cibles webhook : nom, domaines (obligatoires), événements, URL, méthode, authentification, secret de signature, manière de vérifier le serveur, un interrupteur de réseau privé, délai d'expiration et nombre de tentatives, et la charge utile avec les variables sous forme de boutons. Les variables de clé sont en rouge, et c'est l'ajout de l'une d'elles qui déclenche la confirmation décrite plus bas. **Preview what would be sent** appelle l'endpoint de prévisualisation décrit plus bas et affiche la destination avec son port, la manière dont le serveur est vérifié, les fichiers qu'une livraison lit, les en-têtes (identifiants masqués) et le corps rendu avec un certificat et une clé d'exemple. Une prévisualisation disparaît dès que le formulaire change, de sorte que ce qui est à l'écran est toujours ce qui serait enregistré.
 
 Si la charge utile nomme une variable de clé privée, le formulaire affiche un encadré rouge avec l'hôte de destination et laisse **Save target** désactivé jusqu'à ce que vous ayez saisi cet hôte. Une cible déjà confirmée pour son hôte n'est pas redemandée quand vous la renommez ou changez ses domaines ; un hôte différent redemande la confirmation et indique pour quel hôte elle avait été donnée. L'enregistrement n'écrit que `targets`, à partir de la liste que le serveur détient à ce moment-là avec cette seule cible modifiée, de sorte qu'il ne peut pas écraser une modification faite entre-temps via l'API, et il laisse les autres types de cibles (secrets Kubernetes) exactement tels qu'ils sont. Ceux-ci y sont listés et se modifient via l'API. La page n'envoie jamais de consentement : c'est le serveur qui l'écrit.
@@ -494,6 +503,7 @@ Si la charge utile nomme une variable de clé privée, le formulaire affiche un 
 | `{{privkey_pkcs8}}` | la clé privée en PKCS#8 (`BEGIN PRIVATE KEY`) |
 | `{{privkey_traditional}}` | la clé privée en PKCS#1 pour RSA (`BEGIN RSA PRIVATE KEY`) ou en SEC1 pour EC (`BEGIN EC PRIVATE KEY`). Un type de clé sans une telle forme, comme Ed25519, est refusé avec un message, et non remplacé silencieusement |
 | `{{event}}`, `{{domain}}`, `{{timestamp}}`, `{{certificate_sha256}}` | l'événement, le nom du certificat, l'heure, et le SHA-256 du certificat feuille |
+| `{{host}}` | où le certificat est servi, comme `CERTMATE_HOST` (depuis le contrat d'API 2.60) ; ses métadonnées ne sont lues que si le modèle le nomme |
 
 Il n'existe pas de `privkey` tout court : les deux graphies rendent le choix visible, et une faute de frappe dans un nom est refusée à l'enregistrement au lieu de n'envoyer silencieusement rien. Un nom qui ne figure pas dans ce tableau est refusé.
 
@@ -527,7 +537,7 @@ Vérifié avec n8n 2.41.4, un vrai certificat, un nœud Webhook et la charge uti
 
 ```json
 {"domain": "{{domain}}", "event": "{{event}}",
- "certificates": {"cert": "{{cert}}", "key": "{{privkey_pkcs8}}", "rsa_key": "{{privkey_traditional}}",
+ "certificates": {"cert": "{{cert}}", "key": "{{privkey_pkcs8}}", "traditional_key": "{{privkey_traditional}}",
                   "fullchain": "{{fullchain}}", "intermediate": "{{chain}}"}}
 ```
 

@@ -1,0 +1,82 @@
+<!-- The certificates the ACME server issued (#476). -->
+{% from "partials/_page_header.html" import page_header %}
+<div x-data="acmeCertificates()" class="bg-surface rounded-xl shadow-card">
+    <!-- The frame of every page (#1511, P67), as on the server view. -->
+    {% call(slot) page_header('ACME certificates', current_tag='h2', home=false, row='flex flex-wrap items-center justify-between gap-3') %}{% if slot == 'actions' %}
+        <div class="flex items-center gap-2">
+            <!-- Wide enough for its placeholder, which was cut to "Filter by
+                 name or EAB k" at the browser's default width (P72). -->
+            <input type="search" x-model="filter" placeholder="Filter by name or EAB key" aria-label="Filter ACME certificates"
+                   class="h-10 w-56 px-3 border border-border rounded-md text-sm bg-input text-foreground">
+            <button type="button" @click="load()" title="Refresh the ACME certificates" aria-label="Refresh ACME certificates" class="cm-icon-btn"><i class="fas fa-arrows-rotate" aria-hidden="true"></i></button>
+        </div>
+    {% elif slot == 'below' %}
+        <p class="text-xs text-muted mt-2">Ordered by ACME clients from this instance's own root. Newest first.</p>
+    {% endif %}{% endcall %}
+
+    <template x-if="loading && !loaded">
+        <div class="text-center py-10 text-muted text-sm"><i aria-hidden="true" class="fas fa-spinner fa-spin mr-2"></i> Loading...</div>
+    </template>
+    <template x-if="empty">
+        <div class="text-center py-10 px-6 text-muted text-sm" id="acmeEmpty">
+            <div class="mb-2"><i class="fas fa-certificate text-2xl" aria-hidden="true"></i></div>
+            No certificate has been issued over ACME yet.
+            <!-- The state the server is in, which an admin can read (P72): the
+                 sentence was fixed, and kept asking for the server to be
+                 turned on after it was on and had keys. -->
+            <template x-if="serverState === 'off'">
+                <span>The ACME server is off: turn it on in <a href="/settings#acme" class="underline">Settings, ACME</a>.</span>
+            </template>
+            <template x-if="serverState === 'no-key'">
+                <span>The ACME server is on, requires an EAB key and has no active one: create one in
+                    <a href="/settings#acme" class="underline">Settings, ACME</a>.</span>
+            </template>
+            <template x-if="serverState === 'on'">
+                <span>The ACME server is on. Its EAB keys and options are in
+                    <a href="/settings#acme" class="underline">Settings, ACME</a>.</span>
+            </template>
+            <!-- State unknown: not an admin, or its answer did not come. -->
+            <template x-if="!serverState && isAdmin">
+                <span>The ACME server and its EAB keys are in <a href="/settings#acme" class="underline">Settings, ACME</a>.</span>
+            </template>
+            <template x-if="!serverState && !isAdmin">
+                <span>An admin manages the ACME server and its EAB keys in Settings, ACME.</span>
+            </template>
+        </div>
+    </template>
+
+    <div class="overflow-x-auto" x-show="loaded && !empty">
+        <table class="min-w-full text-sm" id="acmeCertTable">
+            <thead class="text-xs text-muted uppercase">
+                <tr class="border-b border-border">
+                    <th class="text-left px-6 py-3">Names</th>
+                    <th class="text-left px-3 py-3">Status</th>
+                    <th class="text-left px-3 py-3">Expires</th>
+                    <th class="text-left px-3 py-3">EAB key</th>
+                    <th class="text-left px-3 py-3">Account</th>
+                    <th class="text-left px-3 py-3">Issued</th>
+                    <th class="px-6 py-3"></th>
+                </tr>
+            </thead>
+            <tbody>
+                <template x-for="certificate in shown" :key="certificate.id">
+                    <tr class="border-b border-border last:border-0">
+                        <td class="px-6 py-3 font-mono text-foreground" x-text="joined(certificate.names)"></td>
+                        <td class="px-3 py-3"><span class="text-xs px-2 py-0.5 rounded-full" :class="badge(certificate.status)"
+                                                    x-text="certificate.status"></span></td>
+                        <td class="px-3 py-3 text-muted" x-text="formatDate(certificate.not_after)"></td>
+                        <td class="px-3 py-3 font-mono text-muted" x-text="certificate.eab_kid || 'none'"></td>
+                        <td class="px-3 py-3 font-mono text-muted" :title="certificate.account_id" x-text="shortId(certificate.account_id)"></td>
+                        <td class="px-3 py-3 text-muted" x-text="formatDate(certificate.created_at)"></td>
+                        <td class="px-6 py-3 text-right">
+                            <template x-if="isAdmin && certificate.status === 'valid'">
+                                <button type="button" @click="revoke(certificate)" title="Revoke"
+                                        class="p-2 text-danger-fg hover:text-danger-strong"><i aria-hidden="true" class="fas fa-ban"></i></button>
+                            </template>
+                        </td>
+                    </tr>
+                </template>
+            </tbody>
+        </table>
+    </div>
+</div>

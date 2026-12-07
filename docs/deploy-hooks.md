@@ -110,6 +110,7 @@ Every invocation sets these in the hook's process environment:
 | Variable | Example value |
 |---|---|
 | `CERTMATE_DOMAIN` | `api.example.com` |
+| `CERTMATE_HOST` | `api.example.com`, where the certificate is served: its address for an IP certificate, the host its metadata names for a certificate named apart from its domain, and its name otherwise (`CERTMATE_DOMAIN` stays the name; since API contract 2.60) |
 | `CERTMATE_CERT_PATH` | `/app/certificates/api.example.com/cert.pem` |
 | `CERTMATE_KEY_PATH` | `/app/certificates/api.example.com/privkey.pem` — **not set** for a [CSR-only certificate](csr-only-certificates.md), whose key stays on the device |
 | `CERTMATE_FULLCHAIN_PATH` | `/app/certificates/api.example.com/fullchain.pem` |
@@ -130,7 +131,7 @@ The hook runs as the CertMate process user (in the Docker image: `certmate`, UID
 
 Closes [#632](https://github.com/fabriziosalmi/certmate/issues/632).
 
-A certificate renews when it is due, which is a time nobody chose: the renewal sweep runs at 02:00 with an hour of jitter, and only for the certificates inside the threshold that night. The hook then ran immediately. For a hook that restarts a database or reloads a load balancer, that is an outage at an unpredictable hour.
+A certificate renews when it is due, which is a time nobody chose: the renewal sweep runs at 02:00 UTC with an hour of jitter, and only for the certificates inside the threshold that night. The hook then ran immediately. For a hook that restarts a database or reloads a load balancer, that is an outage at an unpredictable hour.
 
 A `window` separates the two. The certificate still renews whenever it is due — that is driven by expiry and is not negotiable — but the **deploy** is held until the next time the window is open.
 
@@ -222,7 +223,7 @@ Fires every enabled global + domain-specific hook (and every matching typed depl
 }
 ```
 
-This is what the **Run deploy hooks now** button (play icon, Deployment section of the certificate detail panel) calls.
+This is what the **Run deploy hooks** button (play icon, Deployment section of the certificate detail panel, admins only) calls. While deploy hooks are off the button is not offered, and its tooltip says where to turn them on. When a hook or a typed target fails, the message names the first one that failed and gives the first line of what it said: a hook's stderr, or a target's reason; **Settings → Deploy → Recent Executions** keeps the full output. A run that ran nothing (hooks off, or no hook or target for the certificate) is not written to Activity.
 
 ---
 
@@ -539,6 +540,14 @@ and not another placeholder of the notification webhook.
 }
 ```
 
+This is the target as `settings.json` keeps it, not the request. The request's
+body is `payload_template` with its placeholders filled in. For this target, as
+**Preview what would be sent** renders it with the example certificate and key:
+
+```json
+{"name": "shop.example.com", "cert": "-----BEGIN CERTIFICATE-----\nEXAMPLE-CERTIFICATE\n-----END CERTIFICATE-----\n", "key": "-----BEGIN PRIVATE KEY-----\nEXAMPLE-NOT-A-REAL-KEY\n-----END PRIVATE KEY-----\n"}
+```
+
 **In the UI.** Settings → Deploy → **Deploy Targets** lists every target and
 edits the webhook ones: name, domains (required), events, URL, method,
 authentication, signing secret, how the server is verified, a private-network
@@ -569,6 +578,7 @@ string is inserted escaped, so a PEM (which has newlines) cannot break the JSON.
 | `{{privkey_pkcs8}}` | the private key as PKCS#8 (`BEGIN PRIVATE KEY`) |
 | `{{privkey_traditional}}` | the private key as PKCS#1 for RSA (`BEGIN RSA PRIVATE KEY`) or SEC1 for EC (`BEGIN EC PRIVATE KEY`). A key type with no such form, such as Ed25519, is refused with a message, not silently replaced |
 | `{{event}}`, `{{domain}}`, `{{timestamp}}`, `{{certificate_sha256}}` | the event, the certificate's name, the time, and the SHA-256 of the leaf certificate |
+| `{{host}}` | where the certificate is served, as `CERTMATE_HOST` (since API contract 2.60); its metadata is read only when the template names it |
 
 There is no bare `privkey`: the two spellings make the choice visible, and a
 typo in a name is refused when you save instead of silently sending nothing. A
@@ -640,7 +650,7 @@ below; the three steps are what had to be done, not what is generally true of n8
 
 ```json
 {"domain": "{{domain}}", "event": "{{event}}",
- "certificates": {"cert": "{{cert}}", "key": "{{privkey_pkcs8}}", "rsa_key": "{{privkey_traditional}}",
+ "certificates": {"cert": "{{cert}}", "key": "{{privkey_pkcs8}}", "traditional_key": "{{privkey_traditional}}",
                   "fullchain": "{{fullchain}}", "intermediate": "{{chain}}"}}
 ```
 

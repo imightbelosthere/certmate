@@ -24,6 +24,10 @@
 # Python 3.12 — must match Dockerfile base image
 PYTHON_BIN ?= $(shell command -v python3.12 2>/dev/null || echo python3)
 VENV := .venv
+# The venv's bin first on every recipe's PATH, as an activated venv or CI's
+# runner has it: tests that start certbot or the certmate CLI find them there,
+# and skipped (5 of them under `make test-ci`) when make ran without it.
+export PATH := $(CURDIR)/$(VENV)/bin:$(PATH)
 PIP := $(VENV)/bin/pip
 PYTEST := $(VENV)/bin/python -m pytest
 PYTHON := $(VENV)/bin/python
@@ -31,7 +35,6 @@ DOCKER_IMAGE := certmate
 DOCKER_TAG := dev
 
 # Pinned the way ci.yml pins them. flake8 is pinned in requirements-test.txt.
-BANDIT_VERSION := 1.9.4
 
 # The flake8 selection CI enforces: syntax errors and undefined names (E9, F63,
 # F7, F82) and the bug classes that are clean today and must stay clean (#428).
@@ -40,7 +43,8 @@ FLAKE8_SELECT := E9,F63,F7,F82,F811,F632,E711,E712,E713,E714,F401,F841,E722
 # Real-certificate end-to-end files, the list scripts/release.sh runs.
 E2E_FILES := tests/test_health_ready_e2e.py tests/test_cert_lifecycle.py tests/test_async_issuance_e2e.py \
              tests/test_ari_staging_e2e.py tests/test_renewal_uses_todays_settings_e2e.py \
-             tests/test_ca_account_email_e2e.py tests/test_acme_profiles_e2e.py
+             tests/test_ca_account_email_e2e.py tests/test_acme_profiles_e2e.py \
+             tests/test_a_certificate_named_apart_e2e.py
 
 # Default target
 help:
@@ -99,14 +103,15 @@ setup: $(VENV)/bin/activate install-dev
 	@echo "   source .venv/bin/activate"
 
 # The locked set is what the image and the installer run, installed with its
-# hashes; the test requirements go on top constrained by the lock's pins without
-# hashes (requirements.constraints), so a test dependency cannot move a runtime
-# pin, the same way the Dockerfile layers the extras (#686).
+# hashes together with the test requirements from requirements-test.lock, which is
+# constrained by it, so a test dependency cannot move a runtime pin (#686). Then
+# the two clients editable, which have no file to hash, and flake8 and bandit from
+# requirements-lint.lock: the sequence of CI's locked jobs.
 install-dev: $(VENV)/bin/activate
 	$(PIP) install --require-hashes -r requirements-build.lock
-	$(PIP) install --require-hashes -r requirements.lock
-	$(PIP) install -c requirements.constraints -r requirements-test.txt
-	$(PIP) install bandit==$(BANDIT_VERSION)
+	$(PIP) install --require-hashes -r requirements.lock -r requirements-test.lock
+	$(PIP) install --no-deps --no-build-isolation -e ./clients/certmate-sdk -e ./clients/certmate-cli
+	$(PIP) install --require-hashes -r requirements-lint.lock
 
 # ── Run ────────────────────────────────────────────────────────────────
 
@@ -130,11 +135,15 @@ test-integration: $(VENV)/bin/activate
 test-coverage: $(VENV)/bin/activate
 	$(PYTEST) -v --tb=short --cov=modules --cov-report=html --cov-report=term-missing --cov-report=xml -m "not ui and not e2e"
 
-# Character for character what ci.yml's "Run tests with coverage" runs. Node is
-# required, as there, so the frontend tests cannot skip without being noticed.
+# Character for character what ci.yml's "Run tests with coverage" runs: the
+# suite on four workers, then the e2e tests serially, appending to the same
+# coverage data (ci.yml says why). Node is required, as there, so the frontend
+# tests cannot skip without being noticed.
 test-ci: $(VENV)/bin/activate
 	FLASK_ENV=testing TESTING=true CERTMATE_REQUIRE_NODE=1 \
-	$(PYTEST) -v --tb=short --cov=modules --cov-report=xml --cov-report=html --cov-report=json:coverage.json --cov-fail-under=75 -m "not ui and not network"
+	$(PYTEST) -n 4 --tb=short --cov=modules --cov-report= -m "not ui and not network and not e2e"
+	FLASK_ENV=testing TESTING=true CERTMATE_REQUIRE_NODE=1 \
+	$(PYTEST) -v --tb=short --cov=modules --cov-append --cov-report=xml --cov-report=html --cov-report=json:coverage.json --cov-fail-under=75 -m "e2e and not ui and not network"
 	$(MAKE) coverage-floors
 
 coverage-floors: $(VENV)/bin/activate

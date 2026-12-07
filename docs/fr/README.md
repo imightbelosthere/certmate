@@ -1,6 +1,6 @@
 # Documentation CertMate
 
-<!-- CERTMATE-TRANSLATED-FROM bc6b854a04bbb77b -->
+<!-- CERTMATE-TRANSLATED-FROM 01be8ecc91d86434 -->
 
 Bienvenue dans la documentation de CertMate. Ce dossier contient des guides complets pour toutes les fonctionnalités.
 
@@ -28,8 +28,10 @@ Bienvenue dans la documentation de CertMate. Ce dossier contient des guides comp
 - **[Découverte et inventaire des certificats](../discovery-inventory.md)** — découverte par sonde/CT-log, inventaire, adoption, maturité cryptographique *(en anglais)*
 - **[Deploy hooks](./deploy-hooks.md)** — hooks post-émission : configuration, test, expurgation de la sortie, fenêtres de maintenance
 - **[Certificats CSR-only](../csr-only-certificates.md)** — émettre et renouveler quand la clé privée reste sur l'appareil *(en anglais)*
+- **[Serveur ACME](../acme-server.md)** : certificats pour des noms internes et des adresses IPv4 à certbot, lego, acme.sh et cert-manager, depuis une racine propre à CertMate *(en anglais)*
 - **[Webhooks](../webhooks.md)** — webhooks génériques : modèles de payload, authentification, vérification de signature *(en anglais)*
 - **[Conformité](./compliance.md)** — chaîne d'audit, attribution des acteurs, posture NIS2/eIDAS
+- **[Cryptographie post-quantique](../post-quantum.md)** : ce que CertMate fait aujourd'hui de l'échange de clés, des certificats et de l'inventaire post-quantiques, et ce qu'il ne fait pas *(en anglais)*
 - **[Sauvegardes et restauration](../backup.md)** — les deux types d'archive, copies hors de l'hôte, restauration, mot de passe administrateur perdu *(en anglais)*
 - **[Sondes de déploiement](./probes.md)** — vérifier qu'un certificat renouvelé est réellement servi
 - **[Authentification unique (OIDC)](../sso.md)** — connexion OpenID Connect, correspondance des rôles, provisionnement *(en anglais)*
@@ -261,7 +263,7 @@ CertMate est distribué sous licence MIT. Voir le fichier LICENSE dans le dépô
 
 ---
 
-**Version actuelle** : 2.50.1
+**Version actuelle** : 2.63.0
 
 <div align="center">
 

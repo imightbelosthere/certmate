@@ -1,6 +1,6 @@
 # Serveur MCP (Model Context Protocol) CertMate
 
-<!-- CERTMATE-TRANSLATED-FROM 8ff9ffe2c5fe3b5b -->
+<!-- CERTMATE-TRANSLATED-FROM 039a641d5a574f97 -->
 
 CertMate inclut un serveur MCP (Model Context Protocol) intégré écrit en Node.js. Cela permet aux assistants IA agentiques (tels que Claude ou Gemini) d'inspecter les statuts des certificats, de déclencher des renouvellements, de demander des diagnostics et d'interagir directement avec l'API CertMate.
 
@@ -10,13 +10,13 @@ Le serveur MCP CertMate expose les outils suivants aux assistants IA :
 
 **Inventaire et statut**
 1. **`certmate_list_certificates`** — Liste tous les certificats gérés par l'instance CertMate active (avec expiration, statut, domaines).
-2. **`certmate_get_certificate`** — Détail complet pour un domaine : statut, jours avant expiration, SANs, fournisseur DNS/CA, indicateur de renouvellement automatique. Utilisez-le pour décider si un certificat doit être renouvelé.
+2. **`certmate_get_certificate`** — Détail complet pour un domaine : statut, jours avant expiration, SANs, fournisseur DNS/CA, indicateur de renouvellement automatique, et `host`, où le certificat est servi (son adresse pour un certificat IP). Utilisez-le pour décider si un certificat doit être renouvelé.
 3. **`certmate_get_activity`** — Activité récente/journal d'audit, pour diagnostiquer ce qui a changé ou échoué.
 4. **`certmate_diagnostics`** — Instantané de diagnostic complet et nettoyé.
 5. **`certmate_get_settings`** — Paramètres globaux et configuration, avec les valeurs secrètes masquées.
 
 **Opérations sur le cycle de vie**
-6. **`certmate_create_certificate`** — Demande un nouveau certificat TLS pour un domaine (DNS provider, account, CA optionnels). Le serveur demande toujours une émission asynchrone, donc cet outil retourne un `job_id` (HTTP 202) à interroger.
+6. **`certmate_create_certificate`** — Demande un nouveau certificat TLS pour un domaine (nom, DNS provider, account, CA optionnels). Avec `name`, un second certificat pour un domaine reçoit un nom à part ; cela requiert le contrat d'API 2.61, que l'outil demande d'abord au serveur. Le serveur demande toujours une émission asynchrone, donc cet outil retourne un `job_id` (HTTP 202) à interroger.
 7. **`certmate_renew_certificate`** — Renouvelle un certificat existant si CertMate le considère comme dû selon sa politique de renouvellement ; un certificat pas encore dû reste tel quel, et le job indique `renewed: false`. Également asynchrone : retourne un `job_id`.
 8. **`certmate_get_job`** — Interroge un job asynchrone de création/renouvellement/mise à jour par `job_id` jusqu'à ce que son statut soit `succeeded` ou `failed` (`queued` et `running` ne sont pas des statuts finaux).
 9. **`certmate_set_auto_renew`** — Active ou désactive le renouvellement automatique pour un seul domaine.
@@ -28,7 +28,7 @@ Le serveur MCP CertMate expose les outils suivants aux assistants IA :
 13. **`certmate_list_dns_accounts`** — Comptes fournisseurs DNS configurés (identifiants masqués) ; utilisez un ID de compte retourné comme `account_id` lors de la création d'un certificat. **Nécessite `admin`.**
 
 **Modification et suppression**
-14. **`certmate_update_certificate`** — Modifie sur place la couverture d'un certificat existant en le réémettant : remplace l'ensemble des SAN et/ou l'alias DNS-01. Le domaine principal est l'identité du certificat et ne peut pas être modifié ici. Retourne un `job_id`.
+14. **`certmate_update_certificate`** — Modifie sur place la couverture d'un certificat existant en le réémettant : remplace l'ensemble des SAN et/ou l'alias DNS-01, ou le réémet sous un autre compte de la CA avec `ca_account_id` : un identifiant désigne ce compte, `""` le compte par défaut de la CA, et sans ce champ le certificat garde le compte sous lequel il a été émis. Un compte exige le contrat d'API 2.76, que l'outil demande d'abord au serveur. Le domaine principal est l'identité du certificat et ne peut pas être modifié ici. Retourne un `job_id`.
 15. **`certmate_delete_certificate`** — **Destructif et irréversible.** Supprime les fichiers du certificat du disque et le domaine des paramètres. **Nécessite `admin`.**
 16. **`certmate_get_certificate_file`** — Retourne un fichier de certificat en PEM brut, prêt à coller, plutôt qu'enveloppé dans du JSON. `cert.pem`, `chain.pem` et `fullchain.pem` sont lisibles par un `viewer` ; `privkey.pem`, `combined.pem` et `cert.pfx` contiennent du matériel de clé et nécessitent `operator`.
 
@@ -55,11 +55,12 @@ plutôt l'`account_id` dans le prompt, ou donnez-lui délibérément un token ad
 ## Configuration
 
 ### Prérequis
-- Node.js (>= 20 — `mcp/package.json` déclare `engines.node: ">=20.0.0"`)
-- npm
+- Node.js 20 ou plus récent (`mcp/package.json` déclare `engines.node: ">=20.0.0"`)
 
 ### Installation
-Naviguez vers le répertoire `mcp/` dans le dépôt CertMate et installez les dépendances :
+Le serveur est publié sur npm sous le nom [`certmate-mcp-server`](https://www.npmjs.com/package/certmate-mcp-server). Un client MCP le lance avec `npx`, il n'y a donc rien à installer au préalable : les exemples de configuration ci-dessous le démarrent avec `npx -y certmate-mcp-server`.
+
+Pour le lancer plutôt depuis un checkout (pour le développement), installez ses dépendances et pointez le client vers `node /absolute/path/to/certmate/mcp/index.js` :
 ```bash
 cd mcp
 npm install
@@ -68,21 +69,21 @@ npm install
 ### Variables d'environnement
 Le serveur MCP communique avec l'API REST CertMate et nécessite deux variables d'environnement :
 - `CERTMATE_URL` — L'URL de votre instance CertMate (défaut : `http://localhost:8000`).
-- `CERTMATE_TOKEN` — Un token Bearer API valide avec les permissions de rôle appropriées (généralement `operator` ou `admin`). Pour un agent auditable, utilisez une clé marquée comme clé d'agent (voir [Attribution d'audit](#attribution-daudit)).
+- `CERTMATE_TOKEN` — Une clé d'API avec les permissions de rôle nécessaires (généralement `operator` ou `admin`), ou l'API Bearer Token, qui a un accès administrateur complet. Pour un agent auditable, utilisez une clé marquée comme clé d'agent (voir [Attribution d'audit](#attribution-daudit)).
 
 Optionnel :
 - `CERTMATE_AGENT_SESSION` — Surcharge l'ID de session par processus que le serveur envoie à chaque appel (`X-CertMate-Agent-Session`), pour qu'une exécution puisse être corrélée avec l'ID d'un orchestrateur externe. Un nouvel UUID est généré par processus s'il n'est pas défini.
 - `CERTMATE_AGENT_ID` — Un libellé pour ce déploiement d'agent (`X-CertMate-Agent-Id`, défaut `certmate-mcp-server`).
 
 ### Exemple d'intégration (configuration de Claude Desktop)
-Pour ajouter le serveur MCP CertMate à Claude Desktop, ajoutez ceci à votre fichier de configuration (généralement situé dans `~/Library/Application Support/Claude/claude_desktop_config.json` sur macOS ou `%APPDATA%\Claude\claude_desktop_config.json` sur Windows) :
+Pour ajouter le serveur MCP CertMate à Claude Desktop, ajoutez ceci à votre fichier de configuration (généralement situé dans `~/Library/Application Support/Claude/claude_desktop_config.json` sur macOS ou `%APPDATA%\Claude\claude_desktop_config.json` sur Windows). Cursor lit le même bloc depuis `~/.cursor/mcp.json`.
 
 ```json
 {
   "mcpServers": {
     "certmate": {
-      "command": "node",
-      "args": ["/absolute/path/to/certmate/mcp/index.js"],
+      "command": "npx",
+      "args": ["-y", "certmate-mcp-server"],
       "env": {
         "CERTMATE_URL": "http://localhost:8000",
         "CERTMATE_TOKEN": "your_secure_bearer_token"
@@ -92,10 +93,19 @@ Pour ajouter le serveur MCP CertMate à Claude Desktop, ajoutez ceci à votre fi
 }
 ```
 
+### Claude Code
+
+```bash
+claude mcp add certmate --scope user \
+  -e CERTMATE_URL=http://localhost:8000 \
+  -e CERTMATE_TOKEN=your_secure_bearer_token \
+  -- npx -y certmate-mcp-server
+```
+
 ### Autres clients MCP (Gemini, etc.)
 
 Le serveur parle MCP standard sur stdio, donc tout client qui supporte MCP fonctionne
-de la même manière : pointez-le vers `node /absolute/path/to/certmate/mcp/index.js` et définissez les
+de la même manière : faites-lui exécuter `npx -y certmate-mcp-server` et définissez les
 deux variables d'environnement. Rien dans le serveur n'est spécifique à Claude.
 
 ## Utiliser CertMate avec un agent IA (tâches planifiées)
@@ -144,8 +154,8 @@ seulement s'il doit exécuter des deploy hooks, lister les comptes DNS, supprime
 ## Attribution d'audit
 
 Pour que la piste d'audit puisse distinguer les actions d'un agent de celles d'un opérateur humain,
-donnez au serveur MCP une **clé API dédiée, marquée comme agent**, plutôt que le token Bearer
-global legacy :
+donnez au serveur MCP une **clé API dédiée, marquée comme agent**, plutôt que
+l'API Bearer Token :
 
 1. Dans CertMate, allez dans **Paramètres → Clés API**, créez une clé et cochez **Clé d'agent
    IA** (ou envoyez `"is_agent": true` à `POST /api/keys`). Donnez-lui le rôle le plus bas dont elle a besoin,
@@ -157,7 +167,7 @@ Chaque action sur un certificat que l'agent effectue ensuite est enregistrée av
 `actor.kind="agent"`, l'ID stable de la clé, et le `X-CertMate-Agent-Session`
 par processus que le serveur envoie — vous pouvez ainsi montrer plus tard exactement quelles
 modifications de certificat un agent IA a effectuées, sous quelle identité, et groupées par exécution.
-Le token Bearer global legacy réduit chaque appelant à `api_user` sans ID de
+L'API Bearer Token réduit chaque appelant à `api_user` sans ID de
 clé et est enregistré comme `api_token`, pas `agent`. L'en-tête de session d'agent est une
 déclaration informative et ne promeut jamais, à lui seul, un appelant au rang d'`agent`.
 

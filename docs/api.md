@@ -121,6 +121,16 @@ OCSP). Each of them says so in its entry.
 Authorization: Bearer YOUR_TOKEN
 ```
 
+The token is either an API key, created in **Settings → API Keys** or with
+`POST /api/keys`, with its own role, expiry and domain scope, or the
+**API Bearer Token**, the one token set by `API_BEARER_TOKEN` (or
+`API_BEARER_TOKEN_FILE`, which takes precedence). The API Bearer Token has full
+admin access and cannot be changed from the web interface: its settings save
+refuses `api_bearer_token`. To rotate it, set the variable to a new random
+token of at least 32 characters and restart: at startup
+the new token replaces the stored one, and the old one stops working. Give
+scripts and agents a scoped API key instead.
+
 ### Example Request
 
 ```bash
@@ -142,9 +152,11 @@ An API key can carry `allowed_domains`, a list of exact names and
 `*.example.com` patterns. What such a key is answered, since API contract
 **2.43**:
 
-- **A certificate** is the key's when its scope covers every name the
-  certificate covers: its own, the `san_domains` recorded with it, and the DNS
-  names in the certificate. Otherwise every certificate route answers
+- **A certificate** is the key's when its scope covers its name and every name
+  the certificate covers: its host, the `san_domains` recorded with it, and the
+  DNS names in the certificate. The host is the certificate's name unless its
+  metadata names another (#854), and the address of an IP certificate, which no
+  scope can list. Otherwise every certificate route answers
   `403 DOMAIN_OUT_OF_SCOPE` and the list leaves it out. The same when the names
   cannot be read. Reissue answers `403` for a name outside the scope whether or
   not a certificate exists for it.
@@ -181,8 +193,13 @@ API endpoints have rate limits to prevent abuse:
 | OCSP Status        | 200   | minute |
 | CRL Download       | 60    | minute |
 | Per-IP ceiling     | 600   | minute |
+| ACME server (`/acme/`) | 300 | minute |
 
 The working bucket is per API key (requests authenticated with the same bearer key share one limit) and per IP for session/anonymous requests, so several clients behind one NAT or proxy do not share — and abuse — a single bucket.
+
+The [ACME server](acme-server.md) has a bucket of its own, `acme`, per client
+address, for every request under `/acme/`, since API contract **2.55**. A client over it gets the ACME
+problem `rateLimited` with `429` and `Retry-After: 60`, and no new nonce.
 
 Every `/api/` request is **also** counted against a coarse per-IP ceiling, checked first. It sits far above the working limits, so a normal client never meets it; it exists because a bucket keyed only on the caller-supplied bearer token can be reset at will by changing the token, which previously made the per-key limits — and the protection on the unauthenticated OCSP and CRL endpoints — bypassable.
 
@@ -257,6 +274,13 @@ rather than written by hand:
   "expired": false,
   "needs_renewal": false,
   "renews_at": "2026-11-03T08:41:10Z",
+  "expiry_status": "ok",
+  "not_before": "2026-09-01T09:17:12Z",
+  "key_algorithm": "ECDSA",
+  "key_size": 256,
+  "key_curve": "secp256r1",
+  "key_classification": "acceptable",
+  "key_detail": "elliptic curve secp256r1",
   "private_key_present": true,
   "private_key_state": "present",
   "reissue_required": false,
@@ -266,6 +290,7 @@ rather than written by hand:
   "alias_dns_provider": null,
   "san_domains": ["www.example.com"],
   "ca_provider": "letsencrypt",
+  "staging": false,
   "ca_account_id": "default",
   "imported_at": null,
   "external": false,
@@ -288,8 +313,11 @@ rather than written by hand:
     "renew_at": "2026-11-03T08:41:10Z",
     "explanation_url": null
   },
+  "last_renewal_attempt": null,
   "acme_profile": null,
   "acme_profile_withdrawn_at": null,
+  "ip_address": null,
+  "host": "app.example.com",
   "auto_renew": true
 }
 ```
@@ -339,6 +367,38 @@ does not force renewal.
 cannot serve TLS has nothing to wait for. Restoring a share-safe backup
 produces certificates with no key, which is the case this exists for.
 
+##### What key does it have?
+
+The certificate's public key, read and classified the way the
+[cryptographic readiness report](#cryptographic-readiness-report) reads it, so a
+certificate reads the same in both. Since API contract **2.85**.
+
+| field | meaning |
+| :--- | :--- |
+| `key_algorithm` | `RSA`, `ECDSA`, `Ed25519`, `Ed448`, `DSA`, `ML-DSA-44`, `ML-DSA-65`, `ML-DSA-87`, or `Unknown` for a key that cannot be read or named. |
+| `key_size` | Bits: the modulus for RSA and DSA, the curve size for ECDSA, `256` for Ed25519, `448` for Ed448. `null` for ML-DSA, whose parameter set is its name, and for `Unknown`. |
+| `key_curve` | The curve of an ECDSA key, named as the `cryptography` library names it (`secp256r1`, `secp384r1`, `secp521r1`, or another curve the key is on). `null` for every other algorithm. |
+| `key_classification` | `weak`, `acceptable`, `modern`, `pqc` or `unknown`, the table below. The same value as the report's `key_classification` for the same certificate. |
+| `key_detail` | Why the key has its class, in the report's words: the table below, where `<bits>` is `key_size` and `<curve>` is `key_curve`. |
+
+All five are `null` when there is no certificate to read: none on disk, or one
+that does not parse. A certificate whose key cannot be loaded is still read: its
+key is `Unknown` and its expiry is there.
+
+| `key_classification` | the key | `key_detail` |
+| :--- | :--- | :--- |
+| `weak` | RSA under 2048 bits, ECDSA on a curve other than P-256, P-384 and P-521, or DSA | `RSA <bits>-bit is below 2048-bit`, `elliptic curve <curve> below P-256`, `DSA is deprecated` |
+| `acceptable` | RSA from 2048 bits, or ECDSA on P-256, P-384 or P-521 | `RSA <bits>-bit`, `elliptic curve <curve>` |
+| `modern` | Ed25519 or Ed448 | `Ed25519`, `Ed448` |
+| `pqc` | ML-DSA-44, ML-DSA-65 or ML-DSA-87 | `ML-DSA-44 (post-quantum)`, `ML-DSA-65 (post-quantum)`, `ML-DSA-87 (post-quantum)` |
+| `unknown` | `key_algorithm` is `Unknown` | `Unknown` |
+
+The class is the key's alone. The report's `classification` is the worse of the
+key and the signature, so a certificate signed with SHA-1 is `weak` there and
+can be `acceptable` here. The dashboard shows the key under each certificate's
+name and in its details, as `RSA 2048`, `ECDSA P-256`, `Ed25519`, `ML-DSA-65` or
+`Unknown`, and marks only a `weak` one, with `key_detail` on hover.
+
 ##### When will it renew?
 
 `renews_at` is the instant the renewal sweep renews the certificate at, and
@@ -353,6 +413,18 @@ is UTC with a `Z`, `null` when the certificate could not be parsed. Since API
 contract **2.40**; before it, `needs_renewal` was `days_left <= threshold`, which
 could say "due" a night, or for a 45-day certificate two weeks, before the
 sweep renewed.
+
+`expiry_status` says how urgent the certificate is, by the same rule: `warning`
+from `renews_at` on (for an external certificate, from the margin the rule
+would give it), `critical` once the renewal is overdue (a sixth of the lifetime
+left, and never earlier than 7 days before expiry), `expired` after it expires,
+and `ok` before all of that. For a 90-day certificate and the default threshold
+that is 30 and 7 days; for a 47-day one about 15.7 and 7 days; for a 160-hour
+one 80 and 26 hours. The dashboard, the notification bell and the inventory use
+it. It is about time only: a key that is missing shows in `needs_renewal` and
+`private_key_state`. `not_before` is the start of the validity period, UTC with
+a `Z`. Both since API contract **2.62**; before it every short-lived certificate
+was "critical" from the moment it was issued (#1429).
 
 `renewal_info` is what the CA said, per certificate, through ACME Renewal
 Information ([RFC 9773](https://www.rfc-editor.org/rfc/rfc9773.html)) at the
@@ -375,6 +447,61 @@ The timestamps are RFC 3339 UTC with a `Z`. `explanation_url` is the page the
 CA attached to the window, when it gave one; only `https` URLs are kept. Since
 API contract **2.40** the window postpones a renewal as well as bringing one
 forward, within the floor above. Available since API contract **2.23**.
+
+##### Did the last renewal fail?
+
+`last_renewal_attempt` is the last renewal of this certificate that failed,
+whoever asked for it: a `POST /api/certificates/{domain}/renew`, its background
+job, or the renewal sweep. It is kept beside the certificate, so it is there
+after a reload and for a failure nobody watched.
+
+<!-- illustration: one field of a certificate's answer, with an elided error -->
+```json
+"last_renewal_attempt": {
+  "attempted_at": "2026-11-18T09:12:40Z",
+  "outcome": "failed",
+  "error": "Certificate renewal failed: ... DNS problem: NXDOMAIN looking up TXT for _acme-challenge.app.example.com",
+  "hint": "The CA could not verify the DNS TXT record: check that it was created in the name's zone and has had time to propagate. The previous certificate is still in place.",
+  "ca_failure": "validation"
+}
+```
+
+`outcome` is `failed`, the only outcome kept. `error` is what the renewal raised,
+certbot's output included, up to 2000 characters. `hint` is the one the renewal
+job gives for the same error (`GET /api/certificates/jobs/<job_id>`), and always ends with
+"The previous certificate is still in place.": a failed renewal leaves the served
+certificate as it was. The field is `null` when no renewal has failed, after a
+renewal that happened, and once a reissue or an upload has replaced the
+certificate it was about. A domain busy with another operation is not a failed
+renewal and leaves nothing. Since API contract **2.70**.
+
+`ca_failure` says what the CA's answer, in the whole error (not only the 2000
+characters kept), shows went wrong. The first that matches, in this order:
+
+| `ca_failure` | When the error says |
+| --- | --- |
+| `null` | The CA's directory could not be reached (urllib3's own words), or nothing shows the CA answered: a renewal with no certbot lineage, a certificate that already exists, a DNS provider refusing CertMate's credentials. |
+| `rate_limit` | A rate limit: `rateLimited`, Let's Encrypt's "too many certificates", "too many failed authorizations", "too many new orders", "too many new registrations", or its rate-limits page. |
+| `other` | The CA's own fault, not a refusal, checked next: `serverInternal`, `badNonce`, "service is down for maintenance", "had an internal error", also inside "Error creating new order :: ...". |
+| `account` | The account or its registration was refused: "unable to register an account", `invalidContact`, `unsupportedContact`, `invalidEmail`, "invalid email address", `accountDoesNotExist`, `externalAccountRequired`. |
+| `order` | The order was refused at new-order or at finalize: "Error creating new order", "Error finalizing order", "forbidden by policy", `rejectedIdentifier`, `caa` or a CAA record, `badCSR`. |
+| `validation` | A challenge failed at the CA: "Some challenges have failed", "DNS problem", "Invalid response from", the `unauthorized`, `connection`, `dns` and `incorrectResponse` problem types. |
+| `other` | Last: any other ACME problem document (`urn:ietf:params:acme:error:`). |
+
+A record kept before the field is classified from the error it kept. Since
+API contract **2.74**.
+
+##### Is it a staging certificate?
+
+`staging` is `true` when what CertMate records for the certificate is a staging
+CA, whose certificates browsers do not trust: `ca_provider` is
+`letsencrypt_staging`, or the certificate was recorded with the staging flag.
+Before 2.12.0 a Let's Encrypt staging certificate was recorded as `ca_provider`
+`letsencrypt` with that flag, and it still renews from staging, so `ca_provider`
+alone does not tell it from production. For an imported certificate
+`ca_provider` is the CA it renews from and nothing records who issued it, so an
+imported staging certificate set to renew from production answers `false`.
+Since API contract **2.74**.
 
 ##### Deprecated fields
 
@@ -415,7 +542,7 @@ Send a JSON object with:
 
 | Field | Purpose |
 | --- | --- |
-| `domain` | Optional primary identity, one of the certificate's DNS names. Defaults to its first DNS name. |
+| `domain` | Optional primary identity, one of the certificate's DNS names. Defaults to its first DNS name. For an external certificate, see below. |
 | `auto_renew` | Optional JSON boolean, default `true`. Saved with the domain registration. `false` prevents automatic renewal from the first sweep. |
 | `certificate` | Exactly one leaf certificate, in PEM format. |
 | `chain` | PEM CA certificates in issuer order (intermediate first). The root is optional. |
@@ -493,13 +620,30 @@ The request carries no renewal configuration. Sending any of `ca_provider`,
 `ca_account_id`, `challenge_type`, `dns_provider`, `account_id`, `domain_alias`,
 `alias_dns_provider` or `acme_profile` with `external` is **400**, and so is
 `auto_renew: true`; omitted, `auto_renew` is `false`. The bundle is validated as
-for any import, and the certificate must also name at least one DNS name and
-nothing but DNS names (no IP addresses or e-mail addresses), with an RSA key of
-at least 2048 bits or an ECDSA key on P-256, P-384 or P-521. `domain` and the
-scope rule are the same as above.
+for any import, and the certificate must name nothing but DNS names and IP
+addresses (no e-mail addresses or URIs), with an RSA key of at least 2048 bits
+or an ECDSA key on P-256, P-384 or P-521.
 
-A name may belong to one certificate only. If any DNS name of the import is
-already covered by a certificate CertMate manages, as its domain or as a SAN,
+Since API contract **2.78**, a certificate from a private CA may name its host
+by a single label (`my-host-name`) and by its IPv4 or IPv6 address beside its
+domain. Each name must be well formed: a domain, one LDH label (not one that
+reads as an address, such as `167772165`), or an address, which is stored in
+canonical text (`2001:db8::1`). The certificate is filed under one name, its
+primary: a DNS name with a domain, or an IPv4 address, filed as `ip-a-b-c-d`
+as for an IP certificate. `domain` picks it, as a name or an address; omitted,
+it is the certificate's first DNS name with a domain, and its first IPv4
+address only when it has no such name. Single labels and IPv6 addresses
+are additional names only, so a certificate with nothing else is **400**: "An
+external certificate needs one name CertMate can file it under: a DNS name
+with a domain, or an IPv4 address". Every name must be in the caller's scope,
+and a scope entry is a DNS name, so a key restricted to domains cannot import a
+certificate that carries a single label or an address. The preview with
+`external: true` and the replacement below check the same way. A certificate
+renewed through a CA still takes DNS names with a domain only.
+
+A name may belong to one certificate only. If any name of the import is
+already covered by a certificate CertMate manages, as its domain or as a SAN
+(an address as the address an IP certificate is served at, too),
 including a domain registered with no certificate yet, the import is
 **409** `NAMES_ALREADY_MANAGED`. Names are compared exactly, without case: a
 wildcard conflicts with the same wildcard, not with the names it matches. The
@@ -852,6 +996,12 @@ rebuild with the subject resolved at start — `client_ca_subject`, else the
 `CERTMATE_CLIENT_CA_*` variables, else the default. So after changing the
 variables, a restart and a reset without `subject` applies them.
 
+`key_algorithm` is optional too, since API contract **2.65**: `rsa-4096`, `ecdsa-p256` or
+`ecdsa-p384`, the new CA's key, and since **2.80** `ml-dsa-44`, `ml-dsa-65` or `ml-dsa-87`
+for a post-quantum root (see [post-quantum](./post-quantum.md)). Omit it to rebuild with the key the instance was started
+with, `CERTMATE_CLIENT_CA_KEY_ALGORITHM` or else `rsa-4096`. A P-384 CA signs with SHA-384, an ML-DSA CA with ML-DSA itself (no separate hash),
+every other with SHA-256. Anything else is refused with 400 before the CA is touched.
+
 **What it does.** Backs up the existing CA, generates a new one, and removes
 every client certificate the old CA signed, because nothing can verify them
 any more. It republishes the CRL, which was signed by the old key and is
@@ -888,8 +1038,10 @@ Create a new client certificate.
 **Parameters**:
 - `common_name` (required) - Certificate subject
 - `email` (optional) - Email address
-- `organization` (optional) - Organization name
-- `organizational_unit` (optional) - Department name
+- `organization` (optional) - Organization name (default:
+  `CERTMATE_CLIENT_CERT_DEFAULT_ORGANIZATION`, or `CertMate`)
+- `organizational_unit` (optional) - Department name (default:
+  `CERTMATE_CLIENT_CERT_DEFAULT_ORGANIZATIONAL_UNIT`, or `Users`)
 - `cert_usage` (optional) - Usage type: `api-mtls`, `vpn`, or custom
 - `days_valid` (optional) - Validity in days (default: 365)
 - `generate_key` (optional) - Generate private key (default: true)
@@ -898,9 +1050,20 @@ Create a new client certificate.
 - `state` (optional) - Subject state or province (default:
   `CERTMATE_CLIENT_CERT_DEFAULT_STATE`, or `Switzerland`)
 - `notes` (optional) - Additional notes
+- `key_type` (optional, since **2.64**) - `rsa` or `ecdsa`: the key CertMate
+  generates. With `key_size` (`2048`, `3072`, `4096`) for RSA or
+  `elliptic_curve` (`secp256r1`, `secp384r1`) for ECDSA. Left out, the
+  `client_cert_key_type` setting applies, RSA 2048 by default. Refused with 400
+  beside a `csr`. A renewal keeps the kind of key
+  ([Configuration](./configuration.md#the-key-of-a-client-certificate)). CertMate does not
+  generate an ML-DSA key; a `csr` may carry one. Since API contract **2.82**, the record of
+  a certificate whose key is ML-DSA has `key_type` `ml-dsa-44`, `ml-dsa-65` or `ml-dsa-87`,
+  with `key_size` and `elliptic_curve` null; before, all three were null.
 
-The two defaults also apply to CSV batch rows and to renewals, which carry
-neither field.
+Left out or left blank, each of these four takes its default, and so does a
+CSV batch row that leaves its column out or empty. A renewal does not: it
+re-issues with the subject the certificate was issued with, so a default
+changed since then does not reach it.
 
 **Response** (201 Created):
 <!-- response: POST /api/client-certs/create 201 -->
@@ -923,6 +1086,9 @@ neither field.
     "country": "CH",
     "state": "Switzerland",
     "cert_usage": "api-mtls",
+    "key_type": "rsa",
+    "key_size": 2048,
+    "elliptic_curve": null,
     "key_usage": [
       "digitalSignature",
       "keyEncipherment"
@@ -934,6 +1100,7 @@ neither field.
     "expires_at": "2027-10-03T09:14:02.481222Z",
     "days_valid": 365,
     "serial_number": "106344602611902843865865504921679461731856720169",
+    "subject_alt_names": [],
     "renewal_enabled": true,
     "renewal_threshold_days": 30,
     "csr_required": false,
@@ -949,7 +1116,10 @@ neither field.
 
 `metadata` is the certificate's record, the same object `GET /api/client-certs/<identifier>`
 answers with. Since API contract **2.49** it carries `country` and `state`, the C and ST
-of the certificate's subject. The `identifier` is the common name made safe for a path, and eight hex
+of the certificate's subject. Since **2.56** it carries `subject_alt_names`, each SAN of the
+certificate as `Type:value`, and a certificate issued from a CSR (`generate_key` false)
+records the CSR's subject as `common_name`, `email`, `organization` and
+`organizational_unit`, since that is what the CA signs, not the fields sent beside it. The `identifier` is the common name made safe for a path, and eight hex
 characters. Its dates (`created_at`, `expires_at`, and later `revoked_at` and
 `superseded_at`) are UTC with a `Z`, like every date-time ([Date-times](#date-times)).
 
@@ -1001,6 +1171,9 @@ List all client certificates with optional filtering.
       "country": "CH",
       "state": "Switzerland",
       "cert_usage": "api-mtls",
+      "key_type": "rsa",
+      "key_size": 2048,
+      "elliptic_curve": null,
       "key_usage": [
         "digitalSignature",
         "keyEncipherment"
@@ -1012,6 +1185,7 @@ List all client certificates with optional filtering.
       "expires_at": "2028-09-03T02:00:11.904134Z",
       "days_valid": 365,
       "serial_number": "38880296300846741349714468885652733141547560996",
+      "subject_alt_names": [],
       "renewal_enabled": true,
       "renewal_threshold_days": 30,
       "csr_required": false,
@@ -1032,6 +1206,9 @@ List all client certificates with optional filtering.
       "country": "CH",
       "state": "Switzerland",
       "cert_usage": "api-mtls",
+      "key_type": "rsa",
+      "key_size": 2048,
+      "elliptic_curve": null,
       "key_usage": [
         "digitalSignature",
         "keyEncipherment"
@@ -1043,6 +1220,7 @@ List all client certificates with optional filtering.
       "expires_at": "2027-10-03T09:14:02.481222Z",
       "days_valid": 365,
       "serial_number": "106344602611902843865865504921679461731856720169",
+      "subject_alt_names": [],
       "renewal_enabled": false,
       "renewal_threshold_days": 30,
       "csr_required": false,
@@ -1063,6 +1241,9 @@ List all client certificates with optional filtering.
       "organization": "ACME Corp",
       "organizational_unit": "IT",
       "cert_usage": "vpn",
+      "key_type": "rsa",
+      "key_size": 2048,
+      "elliptic_curve": null,
       "key_usage": [
         "digitalSignature",
         "keyEncipherment"
@@ -1074,6 +1255,7 @@ List all client certificates with optional filtering.
       "expires_at": "2027-08-12T15:41:27.118350Z",
       "days_valid": 365,
       "serial_number": "571206345791062948120556172980012647738192614",
+      "subject_alt_names": [],
       "renewal_enabled": true,
       "renewal_threshold_days": 30,
       "csr_required": false,
@@ -1138,6 +1320,9 @@ stop reading it.
   "country": "CH",
   "state": "Switzerland",
   "cert_usage": "api-mtls",
+  "key_type": "rsa",
+  "key_size": 2048,
+  "elliptic_curve": null,
   "key_usage": [
     "digitalSignature",
     "keyEncipherment"
@@ -1149,6 +1334,7 @@ stop reading it.
   "expires_at": "2027-10-03T09:14:02.481222Z",
   "days_valid": 365,
   "serial_number": "106344602611902843865865504921679461731856720169",
+  "subject_alt_names": [],
   "renewal_enabled": false,
   "renewal_threshold_days": 30,
   "csr_required": false,
@@ -1181,6 +1367,9 @@ Download certificate, private key, or CSR file.
 - `identifier` - Certificate ID
 - `type` - File type: `crt`, `key`, `csr`, or `pfx` (encrypted PKCS#12; requires a PFX password set in Settings, operator role)
 
+A certificate issued from a CSR has no private key in CertMate, so its `key` and `pfx`
+answer 404. For `pfx` the message says so, where it said "Client certificate not found".
+
 **Response** (200 OK):
 - Content-Type: `application/octet-stream`
 - File attachment with proper naming
@@ -1210,6 +1399,10 @@ curl http://localhost:8000/api/client-certs/user-example.com-3f9c2a71/download/c
 **Endpoint**: `POST /api/client-certs/<identifier>/revoke`
 
 Revoke a certificate with optional reason (free text; `unspecified` when none is given).
+Since API contract **2.72** the reason is held to one line of printable text of at most
+200 characters, because it is kept in the certificate's record and in the audit hash
+chain: a longer one, one with a line break or one that is not text is a `400`, and
+nothing is revoked.
 The answer is a message; the revocation is in the certificate's record (`revoked`,
 `revoked_at`, `reason_revoked` in `GET /api/client-certs/<identifier>`), in the CRL, which
 is regenerated, and in what the OCSP responder answers. A certificate that does not
@@ -1275,6 +1468,9 @@ certificate that does not exist is a `404` (a `400` before API contract **2.37**
     "country": "CH",
     "state": "Switzerland",
     "cert_usage": "api-mtls",
+    "key_type": "rsa",
+    "key_size": 2048,
+    "elliptic_curve": null,
     "key_usage": [
       "digitalSignature",
       "keyEncipherment"
@@ -1286,6 +1482,7 @@ certificate that does not exist is a `404` (a `400` before API contract **2.37**
     "expires_at": "2028-09-03T02:00:11.904134Z",
     "days_valid": 365,
     "serial_number": "38880296300846741349714468885652733141547560996",
+    "subject_alt_names": [],
     "renewal_enabled": true,
     "renewal_threshold_days": 30,
     "csr_required": false,
@@ -1345,7 +1542,10 @@ curl http://localhost:8000/api/client-certs/stats \
 
 **Endpoint**: `POST /api/client-certs/batch`
 
-Create multiple certificates from CSV data in single request.
+Create multiple certificates from CSV data in single request. `headers` is a list of
+column names and `rows` a list of rows, each a list of cells; since API contract
+**2.72** anything else is a `400` and nothing is created (a string for `rows` used
+to make one certificate per character).
 
 **Request**:
 <!-- request: POST /api/client-certs/batch -->
@@ -1532,6 +1732,14 @@ curl http://localhost:8000/api/crl/download/info \
 `openssl` and the inventory's `issuer` also use). Before API contract **2.39** it was the
 Python representation of the name, `<Name(CN=CertMate CA,...)>`.
 
+The list itself carries the two extensions RFC 5280 section 5.2 requires, both
+non-critical: the Authority Key Identifier, copied from the CA certificate's Subject Key
+Identifier (or derived from its key when the certificate has none), and a CRL Number that
+grows with every rebuild. The last number is kept beside the CA, in `crl_number`, and a
+rebuild never goes below the number of the `crl.pem` already published. The client
+certificates the CA signs carry the same Authority Key Identifier, so a relying party
+finds their CA as it finds the list's.
+
 ---
 
 #### 12. Download Domain Certificate Files
@@ -1638,7 +1846,20 @@ required; the rest falls back to the settings (default DNS provider and
 account, default CA, default key type). Every field is in the
 `CreateCertificate` model in `/api/swagger.json`:
 
-- `domain`, and `san_domains` for more names (`["*.example.com"]`);
+- `domain`, and `san_domains` for more names (`["*.example.com"]`). Since
+  **2.57** `domain` can be an IPv4 address (see
+  [IP-address certificates](#ip-address-certificates));
+- `name`, since **2.61**, to name the certificate apart from its domain: a
+  second certificate for `example.com`, from another CA, named
+  `internal.example.com`. The certificate is for `domain`, which every answer
+  gives as its `host`, and every later request takes the name. A name has the
+  shape of a DNS name, is not a wildcard, is not given to an IP-address
+  certificate, and is refused with `409` when a certificate already has it.
+  Left out, or equal to `domain`, the certificate is named by its domain. A
+  key restricted to domains must have the name in its scope as well as
+  `domain` and `san_domains`, since every later request on the certificate is
+  judged on its name too. In the dashboard: **Name** in the create form's
+  advanced options;
 - `dns_provider` and `account_id`; `domain_alias` and `alias_dns_provider` for
   DNS-01 through an alias zone;
 - `ca_provider` and `ca_account_id`; `challenge_type` (`dns-01`, `http-01` or
@@ -1666,11 +1887,21 @@ account, default CA, default key type). Every field is in the
 {
   "message": "Certificate created successfully for app.example.com",
   "domain": "app.example.com",
+  "ip_address": null,
+  "host": "app.example.com",
   "dns_provider": "cloudflare",
   "ca_provider": "letsencrypt",
   "duration": 41.2
 }
 ```
+
+`domain` is the certificate's name, which every later request takes: the domain
+as CertMate normalised it, or `ip-<address with dashes>` for an IP address,
+with the address in `ip_address` (`null` for a domain). Since **2.57**. `host`
+is where the certificate is served, in this answer and in every certificate
+answer and a create job's result: its address for an IP certificate, the host
+its metadata names for a certificate named apart from its domain (#854), and
+its domain otherwise. Always present, since **2.59**.
 
 With `async`, **202 Accepted** at once, and the job to poll with
 `GET /api/certificates/jobs/<job_id>`:
@@ -1688,6 +1919,35 @@ With `async`, **202 Accepted** at once, and the job to poll with
 
 The answer is not the certificate record; read it with
 `GET /api/certificates/<domain>`.
+
+A job that failed carries `error`, certbot's message, and since API contract
+**2.67** the `error_code` and `hint` the synchronous request would have answered
+with: `CERTIFICATE_CREATION_FAILED` (or `CERTIFICATE_REISSUE_FAILED` for a
+reissue) and what to check, for the challenge it was about. A CA directory
+that cannot be reached at all is named, with its URL. Since **2.69** a renewal
+job that failed carries them too: the `error_code` of the synchronous renew
+(`RENEWAL_FAILED`, `REISSUE_REQUIRED`, `DNS_ACCOUNT_NOT_CONFIGURED`, ...) and a
+`hint`. When the code names the cause, the hint is the synchronous renew's
+message; otherwise it is certbot's hint, when one applies. Either way it ends
+"The previous certificate is still in place.", and that sentence is the whole
+hint when no rule knows the error. A reissue job's hint ends the same way. A
+CA that refused to register the ACME account (`invalidContact`,
+`unsupportedContact`) is pointed at the contact email under Settings > CA.
+On a create job, an error no rule knows has a `null` hint, as a renew job's
+already could, instead of a generic DNS or port-80 guess: read `error`. The
+synchronous 422 `CERTIFICATE_CREATION_FAILED` is unchanged and keeps that
+generic hint, a string. `hint` is also `null` while the job runs and after it
+succeeds.
+
+A create or reissue job, a keyless reissue's included, carries `ca_provider`,
+the CA its request went to: the one it named; when it named none, for a create
+the instance's default CA, for a reissue the CA the certificate records, or the
+default when it records none. A renewal job carries `null`; the CA a renewal
+goes to is the certificate's `ca_provider`, which is `null` when none was
+recorded. A job that failed carries `ca_failure`, classified from its whole
+error as a certificate's `last_renewal_attempt` is; `null` while it runs, after
+it succeeds, and for a domain busy with another operation. Since API contract
+**2.74**.
 
 **Errors**: 400 validation or configuration (the body names the problem),
 403 scope, 409 `CERTIFICATE_ALREADY_EXISTS` when the domain already has a
@@ -1733,8 +1993,13 @@ explicitly changed (no key flags are sent and certbot keeps the lineage key).
   SCM account must already authorize every name, and no DNS provider, account
   or alias may be given; see [CA providers](ca-providers.md)). Since API
   contract **2.29**.
-- the CA account the certificate was issued under is kept when `ca_provider`
-  does not change; before 2.29 a reissue used the CA's default account.
+- `ca_account_id`: the CA account to reissue under. Omit it to keep the account
+  the certificate was issued under while `ca_provider` does not change (another
+  CA starts from its default account; before 2.29 a reissue always used the
+  CA's default account). `""` is the CA's default account, and an id is that
+  account; an account the CA does not have is refused with 400. certbot writes
+  the account's directory into `renewal/<domain>.conf`, so later renewals use
+  it too. Since API contract **2.76**; before, the field was ignored.
 - `key_type`/`key_size`/`elliptic_curve`: omit to keep the existing key shape
 - `acme_profile`: omit to keep the profile the certificate was issued with, `""`
   for the CA's default, or a profile name; see [ACME profiles](#acme-profiles).
@@ -1763,7 +2028,7 @@ staging:
 | :--- | :--- | :--- |
 | `classic` | 90 days | the default |
 | `tlsserver` | 45 days | no Common Name |
-| `shortlived` | 160 hours | the only one that can name IP addresses (not yet supported by CertMate, [#1130](https://github.com/fabriziosalmi/certmate/issues/1130)) |
+| `shortlived` | 160 hours | the only one that can name IP addresses (see [IP-address certificates](#ip-address-certificates)) |
 
 `POST /api/certificates/create` and `POST /api/certificates/<domain>/reissue`
 take `acme_profile`. Omitted, a new certificate uses the default its CA account
@@ -1785,6 +2050,51 @@ How long before expiry a 45-day or a 160-hour certificate renews is the rule in
 [When will it renew?](#when-will-it-renew): with the default threshold, 15 days
 and about 3 days. Since API contract **2.41**.
 
+#### IP-address certificates
+
+Since API contract **2.57**, `domain` in `POST /api/certificates/create` can be
+a globally routable IPv4 address ([#1130](https://github.com/fabriziosalmi/certmate/issues/1130)).
+Let's Encrypt issues a certificate for an address only in its `shortlived`
+profile and only over HTTP-01, so that is how CertMate asks for one:
+
+- the CA is Let's Encrypt (`letsencrypt` or `letsencrypt_staging`);
+- the challenge is HTTP-01: port 80 of that address must reach CertMate's
+  `/.well-known/acme-challenge/`;
+- the profile is `shortlived` (160 hours).
+
+`ca_provider`, `challenge_type` and `acme_profile` can be left out. A request
+that names another CA, challenge or profile, or adds `san_domains` or a
+`domain_alias`, is refused with `400` before anything is issued, with `async`
+too. So is an address Let's Encrypt cannot reach (private, loopback,
+link-local, CGNAT, multicast, documentation or reserved), and an IPv6 address
+for now ([#854](https://github.com/fabriziosalmi/certmate/issues/854)).
+
+An address is not a name a directory or a certbot lineage can take, so the
+certificate is named `ip-` followed by the address with its dots as dashes:
+`a.b.c.d` becomes `ip-a-b-c-d`. That is the `domain` the create answer and an
+asynchronous job carry, and the name every route about the certificate takes:
+`GET /api/certificates/ip-a-b-c-d`, `.../download`, `.../renew`,
+`.../reissue`, `DELETE`. No domain can have that name, since a domain has a
+dot. Every certificate answer carries `ip_address`: the address for an IP
+certificate, `null` for a domain; and `host`, which for an IP certificate is
+the address too (since **2.59**).
+
+The certificate is registered like any other, and the renewal sweep renews it
+like any other: with the default threshold, about 3 days before it expires
+([When will it renew?](#when-will-it-renew)). A reissue keeps the address,
+HTTP-01 and `shortlived`, and refuses `san_domains`.
+
+It is looked for at its address, never at its name: the deployment check
+(`GET /api/certificates/ip-a-b-c-d/deployment-status`, whose `probe_host` is
+`a.b.c.d` unless a `deployment_host` is set), the dashboard's browser check
+and discovery connect to `a.b.c.d`. CT-log monitoring and the domain health
+checks leave it out: crt.sh answers a query for an address with certificates
+for every name that contains its digits, and those checks are about names.
+
+An API key restricted with `allowed_domains` cannot create or act on an IP
+certificate: its scope lists domains, and an address is not one. The batch
+endpoint takes domains only.
+
 #### Renew a certificate
 
 **Endpoint**: `POST /api/certificates/<domain>/renew` — operator
@@ -1798,6 +2108,218 @@ always `null` before API contract **2.37**.
 
 **Errors**: 404 when no certificate exists for the domain, 403 scope, 409 operation in
 progress or `EXTERNAL_CERTIFICATE`, 422 renewal failed (`RENEWAL_FAILED`, or `REISSUE_REQUIRED` when no private key is left).
+
+---
+
+### ACME server
+
+CertMate can answer ACME (RFC 8555) itself, in front of a CA of its own. The
+protocol is served under `/acme/`, outside this API: an ACME client is given
+the directory URL, `https://<host>/acme/directory`, and signs every request
+with its account key. The endpoints below are CertMate's administration of
+it, admin only, since API contract **2.51**. A key restricted with
+`allowed_domains` is refused.
+
+It is being built in steps (#476). Today it answers the directory, nonces,
+accounts, orders for names and IPv4 addresses with their http-01, dns-01 and
+tls-alpn-01 challenges (a wildcard with dns-01 alone, an address without
+dns-01), finalize, certificates, revocation and renewal information
+(RFC 9773: renew between two thirds and five sixths of the lifetime, at once
+after a revocation; a new order may name the certificate it `replaces`),
+from a root of its own: `/acme/root` serves it to install in trust stores,
+and `/acme/crl` its revocation list. It is off by default.
+
+#### Options
+
+**Endpoint**: `GET /api/acme/server` — admin
+**Endpoint**: `PATCH /api/acme/server` — admin
+
+<!-- response: GET /api/acme/server 200 -->
+```json
+{
+  "enabled": true,
+  "allow_http": false,
+  "eab_required": true,
+  "allowed_identifiers": ["*.guest.lab.internal"],
+  "validity_days": 45,
+  "directory_url": "https://certmate.example.com/acme/directory",
+  "eab_keys": [
+    {
+      "kid": "team-a",
+      "allowed_identifiers": ["*.lab.internal"],
+      "note": "lab cluster",
+      "created_at": "2026-10-18T09:03:16Z",
+      "disabled": false,
+      "accounts": 2
+    }
+  ]
+}
+```
+
+`PATCH` takes any of `enabled`, `allow_http` and `eab_required`, each `true` or
+`false`, `allowed_identifiers` and `validity_days`, and answers with the same
+shape. Another field, or a value of the wrong type, is a `400` that changes
+nothing.
+
+- `enabled`: while `false`, every `/acme/` route answers `404`.
+- `allow_http`: RFC 8555 requires HTTPS, so the ACME routes refuse plain HTTP
+  unless this is `true`, which is meant for a lab. When TLS ends at a proxy in
+  front of CertMate, set `BEHIND_PROXY` instead: the request then keeps the
+  scheme the client used.
+- `eab_required`: an ACME account needs an External Account Binding, an HMAC
+  made with one of the keys below. `false` lets anyone who reaches `/acme/`
+  create an account.
+- `allowed_identifiers`, since API contract **2.52**: the names an account
+  created without an EAB key may order, in the form the EAB keys use. Empty,
+  the default, such an account orders nothing.
+- `validity_days`, since API contract **2.53**: how long a certificate from
+  the ACME CA is valid, 1 to 365, 45 by default. It applies to certificates
+  issued from then on. certbot and acme.sh renew at the moment the server's
+  renewal information suggests, between two thirds and five sixths of the
+  lifetime; lego with a third of it left, its own rule, and at once when that
+  window has passed, as after a revocation; cert-manager with a third of it
+  left. Give acme.sh no `--days`: it then renews by that number and not by
+  the server's window.
+  See [the ACME server's page](acme-server.md#why-45-days).
+
+`directory_url` is built from the address this request reached; give clients
+the one they will reach.
+
+#### EAB keys
+
+**Endpoint**: `GET /api/acme/eab-keys` — admin
+**Endpoint**: `POST /api/acme/eab-keys` — admin
+**Endpoint**: `DELETE /api/acme/eab-keys/<kid>` — admin
+
+An EAB key is the right to create ACME accounts. Each carries the names its
+accounts may order certificates for: a DNS name (`nas.lab.internal`: that
+name only), or `*.` and a DNS name (`*.lab.internal`: every name below it, at
+any depth, and not the name itself). Every name of an order must match one
+of the patterns of the key that enrolled the account, or the order is
+refused with `rejectedIdentifier` before anything is fetched. A disabled
+key's accounts keep ordering within its names. A wildcard `*.B` is allowed by
+a `*.` pattern at or above `B` (`*.lab.internal` allows `*.team.lab.internal`
+and `*.lab.internal` itself), never by an exact name, and is proved with
+dns-01, which the server checks through the resolver CertMate is configured
+with (`dns_resolver` in settings, else the system's).
+
+<!-- request: POST /api/acme/eab-keys -->
+```json
+{"kid": "team-a", "allowed_identifiers": ["*.lab.internal"], "note": "lab cluster"}
+```
+
+`kid` is optional and generated when left out: 1 to 64 letters, digits, `-`
+or `_`. `allowed_identifiers` is required. A `kid` that exists, disabled or
+not, is a `409`: keys are never reused, so the accounts each one enrolled stay
+attributable to it.
+
+Since API contract **2.58**, an allowed identifier can be an IPv4 address
+(`192.168.1.20`) or an IPv4 network in CIDR form written by its first address
+(`10.20.0.0/16`), for the IP-address orders the ACME server takes (RFC 8738).
+An address pattern allows addresses only, and a name pattern names only. A
+network with host bits set, one that allows every address, an IPv6 address,
+and a name whose last label is all digits are a `400`. See
+[ACME server](acme-server.md#the-names-each-client-may-order).
+
+<!-- response: POST /api/acme/eab-keys 201 -->
+```json
+{
+  "kid": "team-a",
+  "hmac_key": "3fJm0oPq2v8xK1r9WbY5sQ7uTzN4aLcE6dHgVkXiR0M",
+  "allowed_identifiers": ["*.lab.internal"],
+  "note": "lab cluster",
+  "created_at": "2026-10-18T09:03:16Z",
+  "disabled": false,
+  "accounts": 0
+}
+```
+
+The `hmac_key` is in this answer and nowhere else: CertMate keeps it to check
+bindings and never returns it again. The client needs both values; certbot
+takes them as `--eab-kid` and `--eab-hmac-key`.
+
+`GET` lists the keys, each with `accounts`, how many ACME accounts it
+enrolled, and never with its `hmac_key`. `DELETE` disables a key: it enrols no
+one again, and the accounts it enrolled keep working. It answers with the key
+as `GET` lists it; an unknown `kid` is a `404`.
+
+Since API contract **2.73**, a refusal of `POST /api/acme/eab-keys` or
+`PATCH /api/acme/server` names the request field it is about in `field`:
+`kid` (also for the `409` of a `kid` that exists), `allowed_identifiers`
+(also when the list is empty or one of its patterns is refused) or `note` for
+a key; `validity_days` or `allowed_identifiers` for the options. An unknown
+option has no `field`, and neither has a key left without
+`allowed_identifiers` or a value of the wrong JSON type: the request
+validation refuses those first, with its own `errors` object.
+
+#### What it issued, and to whom
+
+**Endpoint**: `GET /api/acme/certificates` — viewer
+**Endpoint**: `POST /api/acme/certificates/<certificate_id>/revoke` — admin
+**Endpoint**: `GET /api/acme/accounts` — admin
+**Endpoint**: `POST /api/acme/accounts/<account_id>/deactivate` — admin
+
+Since API contract **2.54**. Every certificate the ACME server issued, newest
+first, with the account that ordered it and the EAB key that enrolled that
+account. `status` is `valid`, `expired` or `revoked`.
+
+<!-- response: GET /api/acme/certificates 200 -->
+```json
+{
+  "certificates": [
+    {
+      "id": "Xq3lP0b2Tz8WmKc1",
+      "names": ["web.lab.internal"],
+      "serial": "5dee5dbd570cfc6fb589f5d70c4902f53715c074",
+      "status": "valid",
+      "not_after": "2026-12-02T10:59:10Z",
+      "created_at": "2026-10-18T10:59:10Z",
+      "revoked_at": null,
+      "revocation_reason": null,
+      "account_id": "3gfmoctqWBAjd9X_",
+      "eab_kid": "team-a"
+    }
+  ]
+}
+```
+
+An admin revokes one with an optional `reason`, an RFC 5280 code: 0
+(unspecified, the default), 1 (keyCompromise), 3 (affiliationChanged), 4
+(superseded) or 5 (cessationOfOperation). The answer is the certificate as
+listed, now `revoked`, and `/acme/crl` lists it from then on. A certificate
+revoked already is a `409`, an unknown id a `404`, another reason a `400`.
+
+<!-- request: POST /api/acme/certificates/<certificate_id>/revoke -->
+```json
+{"reason": 1}
+```
+
+The accounts, each with its EAB key and how many orders and certificates it
+has:
+
+<!-- response: GET /api/acme/accounts 200 -->
+```json
+{
+  "accounts": [
+    {
+      "id": "3gfmoctqWBAjd9X_",
+      "status": "valid",
+      "contact": ["mailto:ops@lab.internal"],
+      "eab_kid": "team-a",
+      "created_at": "2026-10-18T10:55:03Z",
+      "orders": 2,
+      "certificates": 2
+    }
+  ]
+}
+```
+
+Deactivating an account stops it for good: it orders nothing again, and a
+client using it is refused. That is what disabling its EAB key does not do,
+since the accounts a key enrolled keep working. The certificates it already
+has stay valid; revoke them one by one if they must not. The answer is the
+account as listed, now `deactivated`; an account deactivated already is a
+`409`, an unknown id a `404`.
 
 ---
 
@@ -1999,6 +2521,35 @@ itself: a failed callback counts against the login limit of the caller's IP,
 so the next `GET /api/auth/oidc/login` from that IP backs off. Setting up a
 provider is in [sso.md](./sso.md).
 
+#### What a settings save does not decide
+
+Since API contract **2.74** the answer to `POST /api/settings` carries
+`not_in_effect`. For the contact `email` and for every field written into a
+DNS provider's account (in the `accounts` shape or the flat one, and the
+legacy `cloudflare_token`), the save reads the value in effect back the way
+issuance reads it and compares it with the value written: the email the way
+issuance picks it (the default CA's account email first, then the contact
+email, the environment applied), the DNS fields with references resolved and
+the environment and the configuration file applied. Each that differs is an
+entry `{"setting", "by"}`: `setting` is the dotted path written, `by` what
+decides the value in use. No credential value is returned or logged.
+
+| `by` | What happens to the value written |
+| --- | --- |
+| `LETSENCRYPT_EMAIL`, `CLOUDFLARE_TOKEN` | Kept in the file, and replaced by the environment variable whenever the settings are read. |
+| `ca_providers.<ca>.accounts.<id>.email` | Kept, but the default CA's account has an email of its own, which issuance uses. |
+| `default_ca` | Kept, but the default CA, named in `ca`, is not configured, so requests that take the default CA are refused until it is. A request that names another CA is not affected. |
+| `CERTMATE_CONFIG_FILE` | Not saved: the configuration file declares that account, and the account as it declares it is what issuance uses. |
+| `<field>_env`, `<field>_file` | Kept, but the account takes the field from that reference, which comes first. With `problem`, the reference does not resolve and issuance with that account fails until it does: `missing`, `not_a_file`, `too_large` (over 64 KiB), `not_text` (not UTF-8), `empty`, `unreadable`, or `unset` (the variable is not set, or is empty). With `reference_of` as well, the reference belongs to that other field: the account cannot be used, and the field written is not read from it. |
+| `auth_mode` | A Route 53 account in IAM role mode does not use access keys. |
+| `another setting` | The value in use is another, and what decides it cannot be named. |
+| `unchecked` | The read-back could not check the value. After a save that was written, any error in the read-back is logged by its class and lists every value written as `unchecked`; the answer is still 200. |
+
+A value written into an account other than the provider's default is in effect
+for the certificates that name that account, and is not listed. The list is
+empty when every email and DNS account value written is the one in effect;
+other settings are not checked.
+
 #### SSO settings
 
 **Endpoint**: `GET /api/auth/oidc/settings`, `POST /api/auth/oidc/settings`
@@ -2010,6 +2561,14 @@ and a `********` value keeps the stored secret, so what `GET` returned can be
 posted back unchanged. Every write is audited. This is the only way to change
 the block: the bulk settings endpoint refuses the `oidc` key. The keys are
 listed in [sso.md](./sso.md#role-mapping-example).
+
+Since API contract **2.73**, a refused `POST` names the key it is about in
+`field`: `issuer_url`, `client_id`, `default_role`, `scopes` or
+`role_mappings` for a `400`, and `enabled` for the `409` that refuses to turn
+off the only credential. A JSON body that is a list, a string or a number is
+a `400` with no `field` (it answered `500`, or an empty list was read as `{}`
+and answered `200`, before 2.73); `null` is still read as `{}`. A settings
+write that failed has no `field` either.
 
 ### Probing a host
 
@@ -2037,7 +2596,10 @@ the inventory stores, described in
   condition;
 - `revocation` is the verified OCSP/CRL answer, or `null` when
   `check_revocation` is false. It is never `good` unless a signed, current
-  answer said so — see [Revocation](discovery-inventory.md#revocation).
+  answer said so — see [Revocation](discovery-inventory.md#revocation);
+- since API contract **2.83**, each `chain` entry carries its `key`
+  (`type`, `size`, `curve`), and the image reads the served chain, where it
+  answered the leaf alone with `chain_available: false`.
 
 This is how another tool asks CertMate what is being served rather than
 implementing TLS again. It is rate-limited as its own category, because each
@@ -2062,12 +2624,24 @@ logs. Discovery is what fills the second half.
 Returns managed and discovered certificates with an expiry forecast. Filters:
 `?managed=true|false`, `?source=`, `?include_superseded=false`, and the usual paging.
 
+Since API contract **2.68** the certificates CertMate holds are in it whether or not
+discovery has probed them: each one is read from disk at startup and after every
+issuance and renewal, and recorded as managed, with source `issued` (or `imported`
+for an upload not renewed yet), its `managed_domain`, and no endpoint. Before 2.68
+they appeared only once a discovery sweep had probed their host.
+
+Since API contract **2.83** every certificate carries `chain_cas`: the CA
+certificates last seen above it, each with its subject, issuer, fingerprint and
+`key`, from the `chain.pem` CertMate holds or from the chain a server sent; `null`
+when none was seen. A server that sends its leaf alone does not erase it.
+
 Since API contract **2.36** every certificate carries `superseded`, and the summary
 carries a `superseded` count. A certificate is superseded when **every endpoint it
 was seen on has since been seen serving a different certificate**: the old
 certificate of a host that now serves its renewal. One still served on any endpoint
-is never superseded, and neither is one with no endpoint (found in a Certificate
-Transparency log, or issued here and never probed). Nothing is deleted: the inventory
+is never superseded, and neither is one with no endpoint found in a Certificate
+Transparency log. A certificate CertMate holds and has renewed is superseded by its
+successor (since **2.68**). Nothing is deleted: the inventory
 stays a history, which is how a renewal that was never deployed is caught. By default
 the answer still lists every certificate, with the flag; `?include_superseded=false`
 leaves the superseded ones out of the list **and** of the summary, so the counts
@@ -2088,8 +2662,14 @@ status means and how the answer is verified:
 
 **Endpoint**: `DELETE /api/inventory/<fingerprint>` — operator
 
-Removes a discovered record. Managed certificates are not deleted this way;
-this only forgets something discovery found.
+Removes an inventory record and the endpoints observed for it. The certificate
+itself is not touched. A discovery sweep or CT-log poll that finds it again
+records it again. The UI offers this for discovered records, and for a managed
+record only once CertMate no longer holds a certificate for its domain: the
+certificates CertMate holds are recorded at startup and on each issuance or
+renewal, and by a scan only where discovery finds one served, so a managed
+record removed while its certificate is held could leave the Managed count short
+until then.
 
 #### Adoption plan
 
@@ -2146,6 +2726,44 @@ discovered certificate against published deprecation timelines. It is an
 inventory, not a recommendation engine: it counts what is deployed and says
 what is behind. Add `?format=csv` for the per-asset table.
 
+`quantum_vulnerable` counts the certificates whose key algorithm is quantum-vulnerable
+(RSA, ECDSA, EdDSA, DSA). Since API contract **2.81**, ML-DSA keys and signatures are
+classified `pqc`, and a certificate with an ML-DSA key is quantum-vulnerable when a classical
+algorithm signed it (its `detail` names the classical part), not known when its signature is
+missing or not recognised, and safe only when the signature is ML-DSA too; before, an
+ML-DSA certificate was counted in `quantum_vulnerability_unknown`. Since API contract **2.63**, a certificate whose key algorithm
+the report does not recognise is counted in `quantum_vulnerability_unknown` instead, and
+its asset's `quantum_vulnerable` is `null` ("not known"), where it was `false`; the CSV
+says `unknown`. The deprecation notes cite NIST IR 8547 (Final, October 2026): RSA,
+ECDSA and EdDSA deprecated after 2030, disallowed after 2035.
+
+Since API contract **2.83**, the report also applies Chrome's P-256 CA rule: from
+`chrome_p256_ca_cutoff` (`2027-03-15T00:00:00Z`), Chrome 164 and later block a
+certificate whose chain to a Chrome Root Store root has a CA certificate with an
+ECDSA P-256 key. Each asset's `p256_ca_in_chain` lists the CA certificates with a
+P-256 key among those last seen above it (`[]` when none is P-256, `null` when no
+CA certificate was seen), with the rule in `chrome_p256_ca_note` when the list is
+not empty. `chrome_p256_ca` counts the certificates caught and
+`chrome_p256_ca_unknown` those with no chain seen. The CSV column
+`p256_ca_in_chain` says the names, `none` or `no chain seen`. The chain comes from
+the `chain.pem` (or `fullchain.pem`) CertMate holds for a certificate it manages,
+and from the chain a server sent for a probed one; a root the server does not send
+is not read. See [post-quantum](./post-quantum.md#chromes-p-256-ca-rule).
+
+Since API contract **2.84**, a private CA is left out, as the rule leaves it out.
+Each chain entry carries `under_public_root`: `true` when the CA certificate is a
+root of Mozilla's root store (certifi, close to the Chrome Root Store but not the
+same) or is signed by one, `false` when not, `null` when CertMate has no store to
+check against. A P-256 CA in a chain whose entries are all `false` is counted in
+`chrome_p256_ca_private`, not in `chrome_p256_ca`; its asset has `p256_ca_private:
+true` and a note saying the rule does not reach it, and the CSV adds
+`(private CA, not affected)`. A chain recorded before 2.84 has no
+`under_public_root` and is counted as caught until it is seen again (at startup
+for the certificates CertMate holds, on the next discovery sweep for probed ones). Each asset
+also carries `name`: the subject CN, else the first DNS name, else the domain
+CertMate manages it under (certbot's certificates often have no CN); the CSV has
+it as its last column.
+
 #### Domain registrations
 
 **Endpoint**: `GET /api/inventory/domains` — viewer, since API contract **2.6**
@@ -2175,10 +2793,20 @@ scoped key sees only the domains its scope covers.
   "summary": {
     "total": 1,
     "by_status": {"ok": 1, "not_published": 0, "not_registered": 0, "unavailable": 0},
-    "expiry": {"expired": 0, "30": 0, "60": 1, "90": 1}
+    "expiry": {"expired": 0, "30": 0, "60": 1, "90": 1},
+    "tracked": 1
   }
 }
 ```
+
+`summary.tracked` (since **2.71**) is how many registrable domains are
+tracked, within the caller's scope: those of the certificates CertMate holds,
+of the inventory when `include_inventory` is on (the default), and the
+`extra_domains`. A scan looks them up only when registration checks are
+enabled (off by default), and then only the ones due (never asked, a failed
+lookup after 6 hours, a domain expiring within 60 days daily, the rest
+weekly), at most 100 per run. With no row, `tracked` above 0 means none has
+been looked up yet, and 0 means there is nothing to check.
 
 `status` is `ok`, `not_published` (the registry does not publish an expiry —
 `.de`, `.eu`), `not_registered` or `unavailable`; only `ok` carries a date and a
@@ -2234,9 +2862,21 @@ answer opens on what is wrong; a scoped key sees only its own names.
       "first_seen": "2026-09-01T06:30:09Z"
     }
   ],
-  "summary": {"total": 1, "by_status": {"failing": 1, "warning": 0, "unknown": 0, "ok": 0}}
+  "summary": {"total": 1, "by_status": {"failing": 1, "warning": 0, "unknown": 0, "ok": 0},
+              "tracked": 1}
 }
 ```
+
+`summary.tracked` (since **2.71**) is how many names domain health tracks,
+within the caller's scope: the names of the certificates CertMate manages, in
+its settings or on disk (a managed certificate for an IP address is left out),
+the inventory's names when `domain_health.include_inventory` is on (the
+default), and `domain_health.extra_domains`, each with the registrable domain
+behind it; a wildcard counts as the name under it (`*.sub.example.org` as
+`sub.example.org`). These are the domain health settings, not the
+registration ones. A scan checks them only when `domain_health.enabled` is on
+(off by default), and then only the names not checked in the last 20 hours,
+at most 200 per run. 0 with no row means there is nothing to check.
 
 Every check reports one of four statuses, and `unknown` is the one to read
 carefully: it means the check could not be completed, and it is **not** a pass.
@@ -2300,8 +2940,13 @@ does not make an instance into a source of traffic.
 Reads and writes the `deploy_hooks` block: the hooks that run after an
 issuance or a renewal, and the targets they deliver to. This is the only way
 to change that block; the bulk settings endpoint refuses `deploy_hooks`. A
-rejected configuration is answered `400` with the reason. Every save is
-audited, without the hook commands themselves. What the block holds and how
+rejected configuration is answered `400` with the reason. Since API contract
+**2.72** a command refused by the guard names what it found (`';'`, `'&&'`,
+`'$('`, `a line break`...; a control character inside it is written as an
+escape, such as `\n`), and when the refusal is a hook's the answer also
+carries that hook's `hook_id` and the `field` at fault (`hook`, `name`,
+`command`, `timeout` or `window`), so a client can point at the field. A
+refusal of something else, such as `enabled`, carries neither. Every save is audited, without the hook commands themselves. What the block holds and how
 hooks run: [deploy-hooks.md](./deploy-hooks.md).
 
 #### Deploy-hook history
@@ -2344,6 +2989,12 @@ A hook that is not in the configuration is a **404**, with `reason:
 "hook_missing_from_config"`. Before API contract **2.37** every answer was a 404, the
 run record included.
 
+Each test writes a `test` entry on `deploy_hook` to the audit log, and since API
+contract **2.72** its `status` is the outcome: `failure`, with the error, for a run
+that did not pass and for a hook that is not in the configuration. Before, every
+test read `success`. A hook that ran also has its run's own `deploy_hook` entry,
+with `details.dry_run: true`.
+
 #### Run a certificate's deploy hooks now
 
 **Endpoint**: `POST /api/certificates/<domain>/deploy` — admin
@@ -2383,12 +3034,18 @@ ignored: pressing the button is the decision to deploy now.
 
 It answers **200 even when `ok` is false**, so the summary can be read: deploy
 hooks disabled, or nothing configured for this domain, come back as `ok: false`
-with an `error` that says which. Non-2xx is reserved for a bad domain path
+and `total: 0` with an `error` that says which. A run with `total: 0` ran
+nothing and writes no `deploy` entry to the audit log; a run that ran something
+writes one, `success` or `failure`. Non-2xx is reserved for a bad domain path
 (`400`), a certificate that does not exist (`404 CERTIFICATE_NOT_FOUND`), a
 deploy manager that is not running (`503`) and an unexpected failure (`500`).
-Each `results[]` entry is one hook or target run (`hook_name`, `exit_code`,
-`success`, `stdout`, `stderr`, ...), the same record `GET /api/deploy/history`
-keeps.
+Each `results[]` entry is one hook or target run. A shell hook's entry carries
+`hook_name`, `exit_code`, `success`, `stdout`, `stderr`, `error`, ..., the same
+record `GET /api/deploy/history` keeps. A typed target's entry carries `target`,
+`type`, `success`, `status_code` and `message`, which holds the reason a failed
+target gives. A certificate issued from a CSR has no key for a target that
+publishes one: its entry has `target` and `type` set to `null` and a `message`
+that says so.
 
 #### Check what a domain is actually serving
 
@@ -2465,6 +3122,12 @@ client speaks.
 Deprecating does not move the contract version, which is the point of
 deprecating rather than removing; the removal is what would bump the major.
 
+A name that is already an account of that provider with credentials is a `409`
+with `code: DNS_ACCOUNT_EXISTS`, since API contract **2.66**, and the account keeps
+its credentials; change them with `PUT` below. Before 2.66 the create replaced
+them and answered `200`. An account without credentials, such as the empty
+`default` a new instance carries, can still be filled in by a create.
+
 A **Route53** account takes two optional fields, since API contract **2.35**:
 `auth_mode` (`access_keys`, the default, or `iam_role`) and `assume_role_arn`. In
 `iam_role` mode CertMate uses the AWS credential chain of the host and the two
@@ -2489,12 +3152,140 @@ refusal writes anything.
 no account with that id, and a `500` only when the settings could not be written.
 Before API contract **2.37** both were a `500`.
 
+An account that certificates renew through is not deleted: the answer is a `409`
+with `code: DNS_ACCOUNT_IN_USE` and `certificates`, the domains that use it, since
+API contract **2.66**. A certificate uses the account its metadata names, as its
+DNS or alias provider; one that names none uses the provider's default. Move
+those certificates to another account, or delete them, first.
+
+#### Check an account's credentials
+
+**Endpoint**: `POST /api/dns/<provider>/accounts/<account_id>/check` (admin, since API contract **2.75**)
+
+Makes one read-only call to the provider with the account's saved credentials
+and keeps the result. A credential given by reference (`api_token_file`,
+`api_token_env`) is read as issuance reads it. Two providers are checked:
+
+- **Cloudflare**: `GET https://api.cloudflare.com/client/v4/zones?per_page=1`,
+  which user and account-owned tokens can both call. It passes when the token
+  reads at least one zone; a token that reaches no zone fails.
+- **Route53**: `ListHostedZones` with `MaxItems` 1, with the account's keys or,
+  in `iam_role` mode, the host's AWS credential chain and `assume_role_arn`.
+
+A pass proves that the credentials can read zones, and says so in its
+`reason`: permission to change DNS records is tested when a certificate is
+requested, since checking it would take a write. Any other provider answers
+`not_checkable`: no call is made and nothing passes. The call waits 5 seconds
+for a connection and 10 seconds for the answer, and the reason names the one
+that ran out. A check that cannot run (no answer, a refused connection, a
+reference that cannot be read, a referenced file that is not text) is a
+`failed` check, with that as its reason.
+The reason is the provider's own error on one line, at most 200 characters,
+with no credential in it. A reason is never the message of an exception
+CertMate caught: settings refused before any call (a Cloudflare account
+without its token, Route53 settings, a CA or ACME directory URL CertMate
+refuses) give a fixed sentence, the Route53 and CA refusals are written to the
+server log as warnings, an AWS error that is not an answer from AWS is named
+by its class, and an answer from AWS gives the code and message of that
+answer. An account that does not exist is a `404` with
+`code: DNS_ACCOUNT_NOT_FOUND`.
+
+<!-- response: POST /api/dns/<provider>/accounts/<account_id>/check 200 -->
+```json
+{
+  "provider": "cloudflare",
+  "account_id": "production",
+  "last_check": {
+    "outcome": "failed",
+    "at": "2026-11-19T01:12:00Z",
+    "reason": "Cloudflare answered HTTP 403: Invalid access token (code 9109)"
+  }
+}
+```
+
+`GET /api/dns/accounts` gives each account its `last_check`: `outcome` is
+`passed`, `failed`, `not_checkable` or `never`, with `at` and `reason` null when
+the account was never checked. Only a check the server ran records a result,
+and it is kept apart from the settings, so no settings save can write one, and
+deleting the account deletes it. A result belongs to the credentials it
+checked, as issuance would read them now: it is kept under an HMAC, made with
+the instance secret, of the account's fields (all but `name` and
+`description`) with every referenced file and variable read. When any of them
+changes the account reads `never` again (`not_checkable` for a provider with no
+check). A check that failed because a reference could not be read (a missing
+file, an unset variable, a file that is not text) is kept under the account's
+fields and what failed: it reads back while the reference fails the same way,
+and `never` once it resolves or fails another way. The instance secret is
+`SECRET_KEY_FILE`, `SECRET_KEY` or the generated `.secret_key` in the data
+directory: changing it makes every account read `never` until it is checked
+again. A Route53 account in
+`iam_role` mode uses the host's AWS identity, which is not part of that key: its
+pass says that a change to that identity is not seen until the next check.
+
+A create or an update can check first: `POST /api/dns/accounts`,
+`POST /api/dns/<provider>/accounts` and
+`PUT /api/dns/<provider>/accounts/<account_id>` take `?check=1`, and so do the
+deprecated `POST /api/dns-providers/accounts` and the dashboard's own create
+route. The check runs on the account as it would be
+saved. When it fails the answer is a `422` with `code: ACCOUNT_CHECK_FAILED`
+and the result in `last_check`, and nothing is saved;
+`?check=1&save_anyway=1` saves the account anyway and keeps the failed result.
+A provider with no check saves and keeps `not_checkable`. The answer of a save
+made with `check` carries `last_check`. Without `check` a save is what it was
+before 2.75.
+
+The dashboard's CA accounts have their own routes:
+`POST /api/web/settings/ca-providers/<provider>/accounts/<account_id>/check`
+checks a saved CA account, `GET /api/web/settings/ca-account-checks` lists
+every CA account's `last_check`, and the account save route takes `check` and
+`save_anyway` as above, after every refusal of its own. A CA check makes the
+checks issuance makes on the account (an email, its own or the instance's;
+EAB; the directory URL; the trust bundle) and fetches the ACME directory,
+following up to 5 redirects, each over https. Its best outcome is `reachable`,
+never `passed`: the CA checks the account and its EAB key only when it
+registers, and the reason says so.
+
 #### Provider configuration
 
 **Endpoint**: `GET /api/settings/dns-providers` — viewer
 
 Not the same as the two above: this returns which providers are configured and
 how, not the list of accounts. Credential values are masked.
+
+#### Providers this instance can issue with
+
+**Endpoint**: `GET /api/dns/providers` — viewer
+
+Since API contract **2.50**. Whether each supported provider can issue on this
+instance. A provider whose certbot plugin is not installed is refused at
+issuance, after its credentials have been saved, and the published image does
+not carry every plugin (see [DNS providers](dns-providers.md#availability)).
+The setup wizard reads this to mark the providers it cannot use.
+
+<!-- response: GET /api/dns/providers 200 -->
+```json
+{
+  "certbot_answered": true,
+  "checked_at": "2026-10-18T09:12:04Z",
+  "providers": [
+    {"provider": "cloudflare", "plugin": "dns-cloudflare", "available": true},
+    {"provider": "azure", "plugin": null, "available": true},
+    {"provider": "namecheap", "plugin": "dns-namecheap", "available": false}
+  ]
+}
+```
+
+`providers` has every provider `dns_provider` accepts. `plugin` is the certbot
+plugin it needs, `null` for the ones CertMate drives with its own hook (Azure,
+EfficientIP SOLIDserver, a custom script, ACME-DNS). `available` is what the
+issuance preflight decides: `true` when the plugin is installed or none is
+needed. It is about the provider's normal DNS-01 flow: a certificate issued
+through a DNS alias uses CertMate's own hook and needs no plugin.
+
+When certbot could not be run, `certbot_answered` is `false` and `available` is
+`null` for every provider that needs a plugin: unknown, not missing. The answer
+is kept for five minutes and `checked_at` says when certbot was asked; a plugin
+only arrives with a new image, which is a restart.
 
 ### Notifications and events
 
@@ -2570,7 +3361,9 @@ waiting for the schedule.
 Server-Sent Events for certificate lifecycle events. This is the one endpoint
 on this page that a bearer token does **not** open: it requires a session
 cookie, because it is built for a browser tab. A machine client should poll the
-certificate endpoints or use a webhook.
+certificate endpoints or use a webhook. Since **2.60** every event about a server
+certificate carries `host` beside `domain`, as the
+[webhooks](webhooks.md#events) do.
 
 ### Cache
 
@@ -2596,6 +3389,18 @@ Audited, like any other administrative action.
 **Endpoint**: `PUT /api/users/<username>` — admin
 **Endpoint**: `DELETE /api/users/<username>` — admin
 
+An email address belongs to one user. `POST /api/users` answers `409` "Email
+address already in use by another user" when another user holds the address,
+compared without case and surrounding spaces, the way SSO links by email. `PUT
+/api/users/<username>` answers the same `409` when the address changes to one
+another user holds. Re-saving the user's current address, re-cased or not, is
+not a change, even where an install from before this rule has two users on one
+address, and neither is clearing it with `""`. SSO does not link by email when
+more than one user holds the address: the sign-in is refused with
+`oidc_email_ambiguous`. It does not create a user for an address another user
+holds either: the sign-in is refused with `oidc_email_taken`. Both name the
+users in the log and the audit log. Since API contract **2.77**.
+
 #### Create an API key
 
 **Endpoint**: `POST /api/keys` — admin
@@ -2614,10 +3419,14 @@ also enables local authentication, and the response says so with
 needed (on an instance already closed it answers `401`).
 
 Until setup is complete, the anonymous admin is also refused, with the same
-`409 SETUP_BOOTSTRAP_ONLY`, anything that outlives setup or carries private
-keys away: deploy-hook changes, tests and runs, certificate and key downloads,
-and backup creation and download. Restoring and uploading a backup stay
-allowed, since that is how an instance is recovered onto a fresh host.
+`409 SETUP_BOOTSTRAP_ONLY`, every write except the two the first-run screen
+makes (creating the first admin, and `POST /api/auth/config`), and the reads
+that carry private keys away: certificate downloads, client certificate key and
+PFX downloads, and backup downloads. Restoring and uploading a backup are
+refused too: a restore in that window planted a deploy hook and an admin API
+key that outlived setup. To recover onto a fresh host, create the first admin
+and sign in first, or start the instance with `API_BEARER_TOKEN` set
+([backup](./backup.md)).
 
 #### Revoke an API key
 
@@ -2700,7 +3509,7 @@ that cannot authenticate is a backend that silently falls back.
 **Endpoint**: `POST /api/storage/migrate` — admin
 
 Copies certificates from the current backend to another. Read
-`docs/storage-backends.md` before running it.
+[Migrating between backends](storage.md#migrating-between-backends) before running it.
 
 #### Backfill Azure Key Vault certificate objects
 
@@ -2716,8 +3525,8 @@ domains that already exist as secrets. It does not re-issue anything.
 
 **Endpoint**: `GET /api/backups` — viewer
 
-Each entry has `filename`, `size` (bytes) and `created`, and the archive's own
-`metadata`. `size` and `created` were declared on the entry and always `null` before
+Newest first, since API contract **2.66**. Each entry has `filename`, `size` (bytes) and `created`, and the
+archive's own `metadata`. `size` and `created` were declared on the entry and always `null` before
 API contract **2.37**; they were only inside `metadata`.
 
 #### Create one
@@ -2861,7 +3670,7 @@ and may be reworded.
 | `METADATA_SCHEMA_DOWNGRADE` | 409 | `metadata.json` was written by a newer build; the write was refused |
 | `DOMAIN_NOT_IN_SETTINGS` | 409 | The certificate exists on disk but no settings entry names it |
 | `EXTERNAL_CERTIFICATE` | 409 | The certificate was imported as external: CertMate does not issue, renew or reissue it |
-| `NAMES_ALREADY_MANAGED` | 409 | An external import or replacement names a DNS name another managed certificate already covers, or a create, reissue or import through a CA names one an external certificate covers |
+| `NAMES_ALREADY_MANAGED` | 409 | An external import or replacement names a DNS name or an address another managed certificate already covers, or a create, reissue or import through a CA names one an external certificate covers |
 | `CERTIFICATE_NOT_EXTERNAL` | 409 | A replacement by upload for a certificate CertMate renews through a CA |
 | `REPLACEMENT_UNCHANGED` / `REPLACEMENT_EXPIRES_EARLIER` | 409 | A replacement uploads the certificate in place, or one that expires earlier without `allow_earlier_expiry` |
 | `CERTIFICATE_HAS_LINEAGE` | 409 | A replacement for a certificate whose directory holds a certbot lineage |
@@ -2918,6 +3727,40 @@ successful and failed create, renew, reissue, deploy, and auto-renew toggles,
 plus **unattended (scheduler-driven) renewals** — each attributed to the actor
 that performed it and the trigger that caused it.
 
+Since API contract **2.72** it also records:
+
+- **Client certificates created, renewed and revoked** (`resource_type:
+  client_certificate`, `details.common_name`), including an attempt the
+  certificate manager refuses (`status: failure`, with its reason). A renewal
+  names the certificate it issued (`details.new_identifier`). A batch writes
+  one `create` per row; a row with no common name, or one that cannot be
+  read, is named by its row (`batch row 3`). A refused create names what the
+  request sent as one printable line of at most 200 characters, a control
+  character written as its escape and a longer name cut with a marker
+  (`... [cut, 20000 characters]`), so a refusal cannot grow the chain without
+  bound. A request refused before it reaches a certificate (an
+  invalid identifier or reason, a certificate that does not exist) writes
+  nothing.
+- **Every server or client certificate download from the API and the
+  dashboard** that is handed over, server (`certificate`) or client
+  (`client_certificate`, with `details.common_name`): one `download` entry per
+  request, so a ZIP of four files is one entry, with `details.file_type` and
+  `details.key_included` saying whether what was handed over carried the
+  private key. A batch download from the dashboard is one `batch_download`
+  entry naming the certificates in it (`details.domains`, and how many in
+  `details.count`); it never carries a key. A server-certificate download
+  refused for the caller's role or scope is a `denied` entry, as before; a
+  request answered with an error writes no `download` entry. The ACME
+  server's certificate URL, which an ACME client reads once its order is
+  issued, writes none.
+
+Downloads add to the log's size: an automation that pulls a certificate on a
+schedule writes an entry on every pull, about 105,000 a year at one every 5
+minutes. The `.log` file rotates (10 MB × 5 by default,
+`CERTMATE_AUDIT_LOG_MAX_BYTES` and `CERTMATE_AUDIT_LOG_BACKUP_COUNT`); the
+hash chain below grows until part of it is archived (see
+[Retention](./compliance.md#retention-archiving-part-of-the-chain)).
+
 ### Log format
 
 The audit log is written to `logs/audit/certificate_audit.log`. Each line is a
@@ -2962,11 +3805,11 @@ tail -f logs/audit/certificate_audit.log
 ```
 
 - **`actor.kind`** — `user` (a human session / OIDC login), `api_token` (an API
-  key or the legacy global bearer token), `agent` (an API key explicitly flagged
+  key or the API Bearer Token), `agent` (an API key explicitly flagged
   as an AI/MCP agent — see below), `scheduler` (an unattended renewal job), or
   `system`. It is derived **only from the authenticated identity**.
 - **`actor.id` / `token_prefix`** — the stable API key id and token prefix behind
-  the action (absent for the legacy global bearer token, which cannot be told
+  the action (absent for the API Bearer Token, which cannot be told
   apart per-caller — prefer scoped keys).
 - **`actor.agent_session` / `agent_id`** — the values of the client-supplied
   `X-CertMate-Agent-Session` / `X-CertMate-Agent-Id` headers (the MCP server

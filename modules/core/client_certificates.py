@@ -19,7 +19,7 @@ from cryptography import x509
 from cryptography.hazmat.primitives import serialization
 from cryptography.x509.oid import NameOID
 
-from .private_ca import PrivateCAGenerator
+from .private_ca import PrivateCAGenerator, _ml_dsa_name
 from .csr_handler import CSRHandler
 from .constants import MIN_CERTIFICATE_VALIDITY_DAYS, MAX_CERTIFICATE_VALIDITY_DAYS
 
@@ -33,6 +33,14 @@ logger = logging.getLogger(__name__)
 # per-DN authorization rule that the old cohort matches.
 DEFAULT_COUNTRY = "CH"
 DEFAULT_STATE = "Switzerland"
+
+# The organisation and unit a client certificate carries when the caller names
+# neither. Literal defaults in the API, the CSV batch and the manager's
+# signature until they were named here, for the same reason as the two above:
+# kept as they were, so an instance that declares nothing issues exactly what
+# it always issued.
+DEFAULT_ORGANIZATION = "CertMate"
+DEFAULT_ORGANIZATIONAL_UNIT = "Users"
 
 
 # The same two defaults, as this deployment declares them. Read on every call
@@ -58,6 +66,18 @@ def default_client_state() -> str:
     return declared or DEFAULT_STATE
 
 
+def default_client_organization() -> str:
+    """CERTMATE_CLIENT_CERT_DEFAULT_ORGANIZATION, or DEFAULT_ORGANIZATION."""
+    declared = (os.environ.get('CERTMATE_CLIENT_CERT_DEFAULT_ORGANIZATION') or '').strip()
+    return declared or DEFAULT_ORGANIZATION
+
+
+def default_client_organizational_unit() -> str:
+    """CERTMATE_CLIENT_CERT_DEFAULT_ORGANIZATIONAL_UNIT, or DEFAULT_ORGANIZATIONAL_UNIT."""
+    declared = (os.environ.get('CERTMATE_CLIENT_CERT_DEFAULT_ORGANIZATIONAL_UNIT') or '').strip()
+    return declared or DEFAULT_ORGANIZATIONAL_UNIT
+
+
 def check_client_certificate_defaults() -> None:
     """Refuse a declared default that no certificate could carry.
 
@@ -75,6 +95,14 @@ def check_client_certificate_defaults() -> None:
     if len(default_client_state()) > 128:
         raise ValueError(
             "CERTMATE_CLIENT_CERT_DEFAULT_STATE must be 128 characters or less")
+    # 64 is what the create endpoint accepts for each, and the X.509 upper
+    # bound for O and OU (RFC 5280, ub-organization-name / ub-organizational-unit-name).
+    if len(default_client_organization()) > 64:
+        raise ValueError(
+            "CERTMATE_CLIENT_CERT_DEFAULT_ORGANIZATION must be 64 characters or less")
+    if len(default_client_organizational_unit()) > 64:
+        raise ValueError(
+            "CERTMATE_CLIENT_CERT_DEFAULT_ORGANIZATIONAL_UNIT must be 64 characters or less")
 
 
 # Characters allowed verbatim in the on-disk identifier slug. Anything else
@@ -101,6 +129,42 @@ def _slugify_common_name(common_name: str) -> str:
     slug = re.sub(r'\.{2,}', '.', slug)   # collapse '..'+ so no traversal token
     slug = slug.lstrip('.-_')             # _SAFE_IDENTIFIER_RE needs alnum first
     return slug or 'client'
+
+
+def _key_shape(key_type, key_size, elliptic_curve):
+    """The create_csr keyword arguments for a key shape; nothing chosen is RSA 2048."""
+    if key_type is None and key_size is None and elliptic_curve is None:
+        return {'key_type': 'rsa', 'key_size': 2048, 'elliptic_curve': None}
+    if key_type == 'ecdsa':
+        return {'key_type': 'ecdsa', 'key_size': None, 'elliptic_curve': elliptic_curve}
+    return {'key_type': key_type, 'key_size': key_size, 'elliptic_curve': None}
+
+
+def _key_options_of(certificate):
+    """key_type/key_size/elliptic_curve of a certificate's key, None for another algorithm.
+
+    An ML-DSA key, which only a CSR brings (#1585), is named by its parameter set
+    (ml-dsa-44, ml-dsa-65, ml-dsa-87), with no size and no curve. CertMate never generates
+    one, and a CSR-issued certificate is not renewed server-side (#422), so this name never
+    reaches key generation.
+    """
+    from cryptography.hazmat.primitives.asymmetric import ec, rsa
+    key = certificate.public_key()
+    if isinstance(key, rsa.RSAPublicKey):
+        return {'key_type': 'rsa', 'key_size': key.key_size, 'elliptic_curve': None}
+    if isinstance(key, ec.EllipticCurvePublicKey):
+        return {'key_type': 'ecdsa', 'key_size': None, 'elliptic_curve': key.curve.name}
+    return {'key_type': _ml_dsa_name(key), 'key_size': None, 'elliptic_curve': None}
+
+
+def _key_usage_names(certificate):
+    """The key usage bits the certificate carries, by the names the record always used."""
+    try:
+        usage = certificate.extensions.get_extension_for_class(x509.KeyUsage).value
+    except x509.ExtensionNotFound:
+        return []
+    return [name for name, on in (('digitalSignature', usage.digital_signature),
+                                  ('keyEncipherment', usage.key_encipherment)) if on]
 
 
 class ClientCertificateManager:
@@ -214,18 +278,26 @@ class ClientCertificateManager:
         self,
         common_name: str,
         email: str = "",
-        organization: str = "CertMate",
-        organizational_unit: str = "Users",
+        organization: str | None = None,
+        organizational_unit: str | None = None,
         cert_usage: str = "api-mtls",
         days_valid: int = 365,
         generate_key: bool = True,
         csr_pem: Optional[bytes] = None,
         country: str = "",
         state: str = "",
-        notes: str = ""
+        notes: str = "",
+        key_type: str | None = None,
+        key_size: int | None = None,
+        elliptic_curve: str | None = None,
     ) -> Tuple[bool, Optional[str], Optional[Dict[str, Any]]]:
         """
         Create a new client certificate.
+
+        key_type/key_size/elliptic_curve shape the key CertMate generates (#1421): the
+        values server certificates take, RSA 2048/3072/4096 or ECDSA P-256/P-384. None
+        for all three is RSA 2048, what every client certificate had before. Unused with
+        a CSR: that key is the device's.
 
         Args:
             common_name: Common name for the certificate
@@ -241,6 +313,15 @@ class ClientCertificateManager:
         Returns:
             Tuple of (success, error_message, certificate_data)
         """
+        # None is "the caller did not say", resolved to the deployment's
+        # default now rather than in the signature, which is evaluated once at
+        # import. An explicit value, empty included, is kept: a renewal passes
+        # the one recorded at issuance, and must not swap it for today's default.
+        if organization is None:
+            organization = default_client_organization()
+        if organizational_unit is None:
+            organizational_unit = default_client_organizational_unit()
+
         try:
             # Validate common_name
             if not common_name or not common_name.strip():
@@ -289,7 +370,8 @@ class ClientCertificateManager:
                     organizational_unit=organizational_unit,
                     email=email,
                     country=country or default_client_country(),
-                    state=state or default_client_state()
+                    state=state or default_client_state(),
+                    **_key_shape(key_type, key_size, elliptic_curve),
                 )
 
                 if error:
@@ -302,10 +384,9 @@ class ClientCertificateManager:
 
                 with open(csr_path, 'wb') as f:
                     f.write(csr_pem)
-                with open(key_path, 'wb') as f:
-                    f.write(key_pem)
-
-                os.chmod(key_path, 0o600)
+                # 0600 from the first byte, and whole or absent: a key written
+                # with open() and chmod-ed after existed under the umask first.
+                PrivateCAGenerator._atomic_write_bytes(key_path, key_pem, 0o600)
                 logger.debug(f"Generated and saved CSR/key for {identifier}")
 
             else:
@@ -347,6 +428,13 @@ class ClientCertificateManager:
             with open(cert_path, 'wb') as f:
                 f.write(signed_cert.public_bytes(serialization.Encoding.PEM))
             issued_country, issued_state = self._subject_country_and_state(signed_cert)
+            if not generate_key:
+                # The CA signs the CSR's subject, not the fields sent beside
+                # it, so the record says what the certificate says: a CSR for
+                # CN=admin sent with common_name "test-user" used to be listed,
+                # and audited, as test-user.
+                common_name, organization, organizational_unit, email = (
+                    self._subject_identity(signed_cert, email))
 
             # Create metadata
             metadata = {
@@ -366,7 +454,11 @@ class ClientCertificateManager:
                 "country": issued_country,
                 "state": issued_state,
                 "cert_usage": cert_usage,
-                "key_usage": ["digitalSignature", "keyEncipherment"],
+                # What the certificate carries, not a constant: keyEncipherment is
+                # an RSA operation, and an ECDSA certificate does not have it.
+                "key_usage": _key_usage_names(signed_cert),
+                # The key's shape, so a renewal generates the same kind of key (#1421).
+                **_key_options_of(signed_cert),
                 "extended_key_usage": ["clientAuth"],
                 "created_at": utc_now().isoformat(),
                 "expires_at": (utc_now() + timedelta(days=days_valid)).isoformat(),
@@ -376,6 +468,7 @@ class ClientCertificateManager:
                 # existed fall back to deriving it from created_at/expires_at.
                 "days_valid": days_valid,
                 "serial_number": str(signed_cert.serial_number),
+                "subject_alt_names": self._subject_alt_names(signed_cert),
                 "renewal_enabled": True,
                 "renewal_threshold_days": 30,
                 "csr_required": not generate_key,
@@ -389,8 +482,7 @@ class ClientCertificateManager:
 
             # Save metadata
             metadata_path = cert_subdir / "metadata.json"
-            with open(metadata_path, 'w') as f:
-                json.dump(metadata, f, indent=2)
+            self._write_metadata(metadata_path, metadata)
 
             logger.info(f"Successfully created client certificate: {identifier}")
 
@@ -478,6 +570,22 @@ class ClientCertificateManager:
             logger.error(f"Error listing client certificates: {str(e)}")
             return []
 
+    @staticmethod
+    def _write_metadata(path: Path, metadata: dict[str, Any]) -> None:
+        """Replace a certificate's record whole or not at all.
+
+        metadata.json is the only place a client certificate's identity, serial
+        and revocation live. Opening it with 'w' truncated it before the first
+        byte of the new record was written, so a write that stopped in between
+        (a full disk, a killed process) left an empty or half-written file; the
+        listing skips what it cannot parse, and the certificate vanished from
+        the inventory while it stayed valid for the relying parties. The
+        record holds a name and an email, so it is also 0600, as the key files
+        beside it are.
+        """
+        PrivateCAGenerator._atomic_write_bytes(
+            path, json.dumps(metadata, indent=2).encode('utf-8'), 0o600)
+
     def _metadata_lock(self, identifier: str) -> threading.Lock:
         """Return the per-identifier metadata lock, creating it on first use."""
         with self._metadata_locks_mutex:
@@ -539,8 +647,7 @@ class ClientCertificateManager:
                 # the same thing only while the glob yielded exactly one.
                 written = 0
                 for metadata_file in self.client_certs_dir.glob(f"*/{identifier}/metadata.json"):
-                    with open(metadata_file, 'w') as f:
-                        json.dump(metadata, f, indent=2)
+                    self._write_metadata(metadata_file, metadata)
                     written += 1
                 if not written:
                     # get_certificate_metadata found it a moment ago with the
@@ -626,6 +733,28 @@ class ClientCertificateManager:
         return max(1, min(configured, headroom))
 
     @staticmethod
+    def _subject_identity(cert, email=None):
+        """CN, O, OU and email as the certificate's subject carries them.
+
+        The email is the subject's emailAddress when it has one, else what the
+        caller gave, which the subject cannot contradict.
+        """
+        def first(oid):
+            found = cert.subject.get_attributes_for_oid(oid)
+            return str(found[0].value) if found else None
+        return (first(NameOID.COMMON_NAME), first(NameOID.ORGANIZATION_NAME),
+                first(NameOID.ORGANIZATIONAL_UNIT_NAME), first(NameOID.EMAIL_ADDRESS) or email)
+
+    @staticmethod
+    def _subject_alt_names(cert) -> list[str]:
+        """Every SAN the certificate carries, as text, so the record shows them."""
+        try:
+            names = cert.extensions.get_extension_for_class(x509.SubjectAlternativeName).value
+        except x509.ExtensionNotFound:
+            return []
+        return [f'{type(name).__name__}:{name.value}' for name in names]
+
+    @staticmethod
     def _subject_country_and_state(cert) -> tuple[str | None, str | None]:
         """The C and ST in a certificate's subject, each None when absent."""
         def first(oid):
@@ -676,6 +805,18 @@ class ClientCertificateManager:
         days = round((expires - created).total_seconds() / 86400)
         return days if days > 0 else default
 
+    def _renewal_key_shape(self, identifier, metadata):
+        """The key shape a renewal generates: the record's, or for a record written before
+        it kept one, the shape of the certificate it renews, read from its file."""
+        if metadata.get('key_type'):
+            return {k: metadata.get(k) for k in ('key_type', 'key_size', 'elliptic_curve')}
+        for cert_file in self.client_certs_dir.glob(f"*/{identifier}/{identifier}.crt"):
+            try:
+                return _key_options_of(x509.load_pem_x509_certificate(cert_file.read_bytes()))
+            except (OSError, ValueError):
+                break
+        return {'key_type': None, 'key_size': None, 'elliptic_curve': None}
+
     def renew_certificate(self, identifier: str) -> Tuple[bool, Optional[str], Optional[Dict[str, Any]]]:
         """
         Renew a client certificate (create new one with same identity).
@@ -719,6 +860,9 @@ class ClientCertificateManager:
             # the 365-day default, so a 730-day certificate quietly halved its
             # lifetime on every renewal.
             success, error, cert_data = self.create_client_certificate(
+                # The same kind of key as the certificate it replaces (#1421): the
+                # renewal used to give every one a new RSA 2048 key.
+                **self._renewal_key_shape(identifier, old_metadata),
                 common_name=old_metadata.get("common_name", ""),
                 email=old_metadata.get("email", ""),
                 organization=old_metadata.get("organization", "CertMate"),
@@ -783,8 +927,7 @@ class ClientCertificateManager:
                             current = dict(old_metadata)
                         revoked_meanwhile = revoked_meanwhile or bool(current.get("revoked"))
                         current.update(superseded)
-                        with open(metadata_file, 'w') as f:
-                            json.dump(current, f, indent=2)
+                        self._write_metadata(metadata_file, current)
 
                 if revoked_meanwhile:
                     # The identity was revoked while this renewal was signing.
@@ -964,8 +1107,14 @@ class ClientCertificateManager:
         self,
         subject: Optional[Dict[str, str]] = None,
         actor: Optional[str] = None,
+        key_algorithm: str | None = None,
     ) -> Tuple[bool, Optional[str], Dict[str, Any]]:
         """Rebuild the client CA, and remove the certificates it signed (#578).
+
+        `key_algorithm` (#1421), one of PrivateCAGenerator.KEY_ALGORITHMS, is the new CA's
+        key; None keeps the one the instance was configured with (RSA 4096 unless
+        CERTMATE_CLIENT_CA_KEY_ALGORITHM says otherwise). Validated with the subject, before
+        anything is touched.
 
         Two things that have to happen together. Regenerating the CA alone
         would leave a directory of client certificates that nothing can verify
@@ -994,13 +1143,14 @@ class ClientCertificateManager:
         # produce a certificate; catching it here keeps the caller's contract
         # (ok, error, summary) rather than making every caller handle both.
         try:
-            PrivateCAGenerator(self.private_ca.ca_dir, subject=subject)._build_subject()
+            PrivateCAGenerator(self.private_ca.ca_dir, subject=subject,
+                               key_algorithm=key_algorithm)._build_subject()
         except ValueError as error:
             return False, str(error), summary
 
         existing = self.list_client_certificates()
 
-        if not self.private_ca.regenerate(subject=subject):
+        if not self.private_ca.regenerate(subject=subject, key_algorithm=key_algorithm):
             return False, 'could not regenerate the certificate authority; see the log', summary
         summary['backup'] = str(self.private_ca.ca_dir)
 

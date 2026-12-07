@@ -7,13 +7,13 @@ priority class of issue in this project.
 ## Supported versions
 
 Only the latest minor release line receives security fixes. Operators running
-older lines should upgrade to the latest patch on `2.50.x` before reporting —
+older lines should upgrade to the latest patch on `2.63.x` before reporting —
 fixes for retired lines are out of scope.
 
 | Version   | Supported           |
 | --------- | ------------------- |
-| `2.50.x`  | Yes                 |
-| `< 2.50`  | No (please upgrade) |
+| `2.63.x`  | Yes                 |
+| `< 2.63`  | No (please upgrade) |
 
 The supported line moves forward with each `2.x.0` release; everything below
 it is retired at that moment. This file is updated by the release tooling, so
@@ -145,6 +145,11 @@ Details worth knowing before relying on it:
 - A reference that resolves to nothing is **refused**, not treated as empty. A
   missing mount fails issuance with a log line naming the field and the path,
   rather than sending a blank token to the DNS provider.
+- A `_file` reference is read only from a regular file of at most 64 KiB that
+  holds UTF-8 text. A missing file, a directory, a FIFO or a device, a larger
+  file, a file that is not text and an empty one are each refused with that
+  reason, the same way; a FIFO or a device is refused without being read. A
+  file over 64 KiB, which was read before this limit, is now refused.
 
 This does not encrypt anything and is not a substitute for protecting the data
 volume. What it does is let the highest-value secrets live wherever the
@@ -454,7 +459,15 @@ have no hashes at all, because the alternatives were a lock per extras
 combination or a half-hashed install whose errors name the wrong cause and get
 routed around. The `.constraints` file avoids both: each pip invocation in the
 build is either fully hashed (the build tools, the lock) or not hashed at all
-(the extras), never mixed. CI installs the test requirements the same way.
+(the extras), never mixed. CI installs the test requirements from a lock of their own,
+`requirements-test.lock`, resolved under `requirements.constraints` and installed with the main
+lock in one hashed pip command; the storage-live job uses `requirements-storage-live.lock` (the
+test set and the Vault and Infisical backends, x86_64 only), and the PyPI publish job builds and
+uploads the clients with `requirements-publish.lock`, building without isolation so the backend
+is hashed too. The two clients have no file to hash and are installed after the lock with
+`--no-deps`. The one CI install that floats on purpose is the `test` job in `ci.yml`, which
+installs `requirements.txt` as `docs/installation.md` documents it, so a release upstream that
+breaks that path is noticed.
 
 **Two reasons once given here, measured and withdrawn.** "Two architectures
 resolving different binary wheels": for `requirements.txt` and

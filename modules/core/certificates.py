@@ -29,14 +29,19 @@ import urllib.request
 from pathlib import Path
 from typing import ClassVar
 from cryptography import x509
+from cryptography.exceptions import UnsupportedAlgorithm
+from cryptography.hazmat.primitives import hashes
 from .ca_manager import CAManager, resolve_ca_account
 from .cert_labels import tags_from_metadata
-from .shell import ShellExecutor
+from .cert_probe import _public_key_info
+from .crypto_report import _classify_key
+from .shell import ShellExecutor, redact_command
 from .dns_strategies import (DNSStrategyFactory, HTTP01Strategy, PrevalidatedStrategy, acme_webroot_dir,
                              check_certbot_plugin_installed, clamp_propagation_seconds,
                              manual_hook_arguments, plugin_install_hint)
 from .constants import (METADATA_SCHEMA_VERSION, CERTIFICATE_FILES,
                         DEFAULT_RENEWAL_THRESHOLD_DAYS, iter_cert_domain_dirs)
+from .failure_hints import ca_failure, renewal_failure
 from .inventory_sources import collect_domain_sources
 from . import acme_profiles, renewal_policy
 from .domain_entries import entry_auto_renew, entry_domain, entry_external
@@ -58,9 +63,41 @@ from .utils import (
     DeploymentStatusCache, validate_domain, utc_now, utc_now_iso, validate_key_options,
     repair_certbot_lineage_symlinks,
     repair_certbot_renewal_paths,
+    is_ip_identifier, validate_ip_identifier, cert_name_for_ip, ip_for_cert_name,
+    certificate_host,
 )
 
 logger = logging.getLogger(__name__)
+
+#: The key fields of a certificate answer (#1578), all null when there is no
+#: certificate to read: none on disk, or one that does not parse.
+_NO_KEY = dict.fromkeys(
+    ('key_algorithm', 'key_size', 'key_curve', 'key_classification', 'key_detail'))
+
+
+def _leaf_key(cert):
+    """The leaf's public key, read and classified as the crypto report does (#1578).
+
+    The reader is the inventory's (cert_probe) and the classifier the crypto
+    report's, so a certificate reads the same in the list as in the report: its
+    ``key_classification`` there is ``key_classification`` here. A key that
+    cryptography cannot load is Unknown, like one it loads and cannot name. It
+    does not make the certificate unreadable: its expiry is still read.
+    """
+    try:
+        key = _public_key_info(cert)
+    except (UnsupportedAlgorithm, ValueError):
+        key = {'type': 'Unknown', 'size': None, 'curve': None}
+    classification, _quantum_vulnerable, detail = _classify_key(
+        key['type'], key['size'], key['curve'])
+    return {
+        'key_algorithm': key['type'],
+        'key_size': key['size'],
+        'key_curve': key['curve'],
+        'key_classification': classification,
+        'key_detail': detail,
+    }
+
 
 #: The prefixes a failed certbot run is raised with. The API strips the
 #: creation one before adding its own (resources_lifecycle), so both sides
@@ -237,6 +274,17 @@ RENEWAL_INFO_FILE = 'renewal-info.json'
 RENEWAL_INFO_FIELDS = ('status', 'checked_at', 'window_start', 'window_end',
                        'renew_at', 'explanation_url')
 
+# The last renewal that failed, kept beside the certificate until a renewal
+# replaces it (UX perception audit, 2026-11-18, P37). A file of its own for
+# the reason `_record_renewal_info` gives: its writers, the renewal service
+# and the sweep, write it after the domain lock is released. The fields are
+# what the API returns; `cert_sha256` is kept on disk only, to tell a failure
+# of this certificate from one of the certificate it replaced.
+LAST_RENEWAL_ATTEMPT_FILE = 'last-renewal-attempt.json'
+LAST_RENEWAL_ATTEMPT_FIELDS = ('attempted_at', 'outcome', 'error', 'hint')
+# certbot's output can run to pages; the panel shows its first line.
+_RENEWAL_ERROR_KEPT = 2000
+
 
 def _fsync_directory(directory: Path) -> None:
     """Persist a directory entry, so a rename into it survives a power loss.
@@ -388,6 +436,36 @@ def _resolve_all_domains(domain, san_domains, challenge_type):
     return all_domains
 
 
+def ip_certificate_refusal(*, ca_provider, challenge_type, san_domains,
+                           domain_alias, alias_dns_provider, acme_profile):
+    """Why a request for an IP-address certificate cannot be issued, or None (#1130).
+
+    Let's Encrypt issues for an IP only in its short-lived profile, only over
+    HTTP-01, and not with SAN entries or a DNS alias. The caller forces the two
+    it dictates (HTTP-01, 'shortlived') when this returns None; a request that
+    explicitly asked for something else is refused rather than silently
+    overridden. One rule for the two places that ask: the service, so an
+    asynchronous create is refused before it answers 202, and issuance, which
+    every path crosses.
+    """
+    if ca_provider not in ('letsencrypt', 'letsencrypt_staging'):
+        return ("An IP-address certificate is issued by Let's Encrypt only, in "
+                f"its 'shortlived' profile, not by {ca_provider!r}.")
+    if challenge_type not in (None, 'http-01'):
+        return ("An IP-address certificate is validated over HTTP-01 only, "
+                f"not {challenge_type!r}.")
+    if san_domains:
+        return ("An IP-address certificate takes a single address; SAN "
+                "entries are not supported yet (#854).")
+    if domain_alias or alias_dns_provider:
+        return ("An IP-address certificate uses HTTP-01, so a DNS alias "
+                "does not apply.")
+    if acme_profile not in (None, '', 'shortlived'):
+        return ("An IP-address certificate is issued in the 'shortlived' "
+                f"profile only, not {acme_profile!r}.")
+    return None
+
+
 # What the dashboard sends for a browser report's `method` and `source`:
 # `browser-fallback`, `unavailable`, `browser`.
 _REPORT_LABEL = re.compile(r'[a-z0-9][a-z0-9-]{0,31}\Z')
@@ -421,6 +499,18 @@ def _parse_certificate(content):
         return x509.load_pem_x509_certificate(content)
     except ValueError:
         return None
+
+
+def _held_fingerprint(path):
+    """The SHA-256 fingerprint of the certificate in *path*, as the inventory
+    keys it, or None when the file cannot be read or is not a certificate."""
+    try:
+        certificate = _parse_certificate(path.read_bytes())
+    except OSError:
+        return None
+    if certificate is None:
+        return None
+    return certificate.fingerprint(hashes.SHA256()).hex()
 
 
 def _reject_path_escaping_domain(domain):
@@ -466,6 +556,12 @@ class _IssuanceArtifacts:
     credentials_file: str | None = None
     extra_credential_files: list = field(default_factory=list)
     alias_hook_config: str | None = None
+    # The certbot config file holding the CA account's EAB pair (#1461). Its
+    # own list: the DNS step reassigns extra_credential_files after the
+    # command is built, which dropped this file from the cleanup.
+    eab_config_files: list = field(default_factory=list)
+    # The same pair, masked in certbot's error text.
+    eab_secrets: tuple = ()
 
     def temp_paths(self):
         """Every path whose file must be removed when the operation ends.
@@ -481,6 +577,7 @@ class _IssuanceArtifacts:
             self.credentials_file,
             self.alias_hook_config,
             *self.extra_credential_files,
+            *self.eab_config_files,
             self.ca_extra_env.get('REQUESTS_CA_BUNDLE'),
         ]
 
@@ -509,6 +606,11 @@ class _PreparedIssuance:
     key_size: int | None
     elliptic_curve: str | None
     acme_profile: str | None = None
+    # The raw IP-address identifier (#1130) when this is an IP certificate,
+    # else None, kept for what only an address decides (the request shape).
+    # `cert_output_dir` and --cert-name carry the name; `all_domains` starts
+    # with what the CA is asked for: the address, or the host (#854).
+    ip_identifier: str | None = None
 
 
 def _private_key_present(key_state):
@@ -552,7 +654,15 @@ class MetadataWriteFailed(RuntimeError):
 
 class CertificateManager:
     """Class to handle certificate operations"""
-    
+
+    # Moves on every write that clears the certificate-info cache (#1463). A
+    # listing in progress is shared only with listings that see the same
+    # number, so none is answered with what a write it began before has
+    # changed. Kept on the class, not set in __init__, so every instance has
+    # it however it was made; one process holds one manager, so one counter.
+    _listing_generation = 0
+    _listing_generation_lock = threading.Lock()
+
     def __init__(self, cert_dir, settings_manager, dns_manager, storage_manager=None, ca_manager=None, shell_executor=None):
         self.cert_dir = Path(cert_dir)
         self.settings_manager = settings_manager
@@ -789,6 +899,14 @@ class CertificateManager:
         # "example.com" vs "example.com.evil"). A single-domain mutation must
         # not invalidate every other domain's cached info.
         self._certificate_info_cache.clear_prefix(f"{domain}|")
+        with CertificateManager._listing_generation_lock:
+            CertificateManager._listing_generation += 1
+
+    @property
+    def listing_generation(self) -> int:
+        """How many certificate writes this process has seen: a listing that
+        began at one value is stale for a caller who arrives at another."""
+        return CertificateManager._listing_generation
 
     def _seed_acme_account(self, domain, cert_dir, ca_provider, ca_account_id):
         """Give a new domain the ACME account a sibling already registered.
@@ -931,7 +1049,7 @@ class CertificateManager:
                 finally:
                     handle.close()
 
-    def _store_csr(self, domain, cert_output_dir, csr_pem):
+    def _store_csr(self, domain, cert_output_dir, csr_pem, host=None):
         """Validate the CSR, refuse the cases that would silently mislead, and
         write it where renewal can find it again (#599).
 
@@ -939,7 +1057,8 @@ class CertificateManager:
         from the request: a CSR is signed over its own subject and SANs, so the
         CA issues for those names whatever the caller asked for. Deriving them
         anywhere else would let the stored metadata disagree with the
-        certificate on disk.
+        certificate on disk. The CSR must cover *host*, where the certificate
+        is served (#854), which is *domain*, its name, unless said otherwise.
         """
         # Screened here, not trusted from the caller. `create_certificate`
         # already checks it, and that was true of every other unit that builds
@@ -964,18 +1083,19 @@ class CertificateManager:
         except CSRError as e:
             raise RuntimeError(f'{CREATION_FAILED}: {e}')
 
+        host = host or domain
         all_domains = csr_domains(csr)
-        if domain not in all_domains:
+        if host not in all_domains:
             # The directory is named for `domain`, and every later lookup —
-            # renewal, the health check, deploy hooks — goes through that name.
-            # A CSR for other names would produce a certificate filed under a
-            # domain it does not cover.
+            # renewal, the health check, deploy hooks — goes through that name,
+            # and looks for the certificate at its host. A CSR for other names
+            # would produce a certificate filed under a host it does not cover.
             raise RuntimeError(
                 f'{CREATION_FAILED}: the CSR does not cover '
-                f'{domain}. It requests {", ".join(all_domains)}.')
+                f'{host}. It requests {", ".join(all_domains)}.')
         # Primary first, so metadata's san_domains means the same thing here as
         # everywhere else.
-        all_domains = [domain] + [d for d in all_domains if d != domain]
+        all_domains = [host] + [d for d in all_domains if d != host]
 
         # Converting a key-managed certificate into a CSR-only one would leave
         # the old privkey.pem beside a certificate it cannot serve — the exact
@@ -1269,6 +1389,56 @@ class CertificateManager:
             return x509.load_pem_x509_certificate((directory / 'cert.pem').read_bytes())
         except (OSError, ValueError):
             return None
+
+    def certificate_host(self, name):
+        """Where the certificate named *name* is served (`utils.certificate_host`),
+        with its metadata read. Metadata that cannot be read, or a name that
+        cannot name a directory (`_metadata_path` refuses it), leaves the name,
+        or an IP certificate's address."""
+        try:
+            metadata = self._load_metadata(name)
+        except (OSError, ValueError):
+            metadata = {}
+        return certificate_host(name, metadata)
+
+    def held_certificate_sources(self):
+        """Every certificate CertMate holds, by SHA-256 fingerprint: 'issued' or 'imported'.
+
+        What a discovery sweep needs to say where a served certificate came
+        from (the inventory's ``source``): one CertMate obtained is 'issued',
+        one it was given is 'imported', and one it does not hold is neither.
+        Read from each certificate directory: the served copy, and every
+        generation in certbot's lineage archive, which certbot obtained. The
+        served copy is 'imported' while it is the upload: an external
+        certificate (either record, as in `is_external`), or an import not
+        renewed yet, whose metadata still carries ``imported_at``, which a
+        renewal drops.
+
+        A file that is not a readable certificate is left out, so what cannot
+        be read is never called issued.
+        """
+        settings = self.settings_manager.load_settings()
+        held = {}
+        for directory in iter_cert_domain_dirs(self.cert_dir):
+            name = directory.name
+            archive = lineage_archive_dir(directory, name)
+            for generation in sorted(archive.glob('cert*.pem')) if archive.is_dir() else []:
+                fingerprint = _held_fingerprint(generation)
+                if fingerprint:
+                    held[fingerprint] = 'issued'
+            fingerprint = _held_fingerprint(directory / 'cert.pem')
+            if not fingerprint:
+                continue
+            try:
+                metadata = self._load_metadata(name)
+            except OSError:
+                metadata = {}  # the settings entry can still say it is external
+            uploaded = isinstance(metadata, dict) and bool(metadata.get('imported_at'))
+            if uploaded or self.is_external(name, metadata=metadata, settings=settings):
+                held[fingerprint] = 'imported'
+            else:
+                held[fingerprint] = 'issued'
+        return held
 
     def replace_external_certificate(self, domain, cert_files, owned_metadata):
         """Publish an uploaded bundle in place of the external certificate
@@ -2150,7 +2320,13 @@ class CertificateManager:
         return self._certificate_info_from_disk(domain, settings)
 
     def names_covered(self, domain):
-        """Every name the certificate stored as *domain* is valid for, *domain* first.
+        """Every name the certificate stored as *domain* is valid for, its host first.
+
+        The host is where it is served (`utils.certificate_host`): *domain*
+        itself unless its metadata names another host (#854), or the address of
+        an IP certificate. The name is not among the names: it identifies the
+        certificate, and no request serves it. A scope check judges it apart
+        (`every_name_matches`), and a name conflict never does.
 
         A certificate is one object however many names it carries: its key
         serves all of them, so a scope check on a certificate is a check on
@@ -2199,6 +2375,7 @@ class CertificateManager:
                 exists = True
                 certificate = _parse_certificate((cert_files or {}).get('cert.pem'))
                 metadata = metadata or stored_metadata or {}
+        names = [certificate_host(domain, metadata)]
         recorded = metadata.get('san_domains') if isinstance(metadata, dict) else None
         if certificate is None and not isinstance(recorded, list) and exists:
             raise CertificateNamesUnknown(domain)
@@ -2206,6 +2383,14 @@ class CertificateManager:
             names.extend(n for n in recorded if isinstance(n, str))
         if certificate is not None:
             names.extend(csr_domains(certificate))
+            # Its addresses too: an external certificate may name its host by
+            # address (#1538), and with its metadata lost the certificate is
+            # the only record of them.
+            try:
+                names.extend(str(address) for address in certificate.extensions.get_extension_for_class(
+                    x509.SubjectAlternativeName).value.get_values_for_type(x509.IPAddress))
+            except x509.ExtensionNotFound:
+                pass
         seen, ordered = set(), []
         for name in names:
             key = name.strip().lower()
@@ -2215,12 +2400,19 @@ class CertificateManager:
         return ordered
 
     def every_name_matches(self, domain, matches):
-        """True when *matches* accepts every name the certificate covers.
+        """True when *matches* accepts every name the certificate covers, and
+        the name it is filed under.
 
         False when one is refused, and False when the names cannot be read
         (`CertificateNamesUnknown`): a scope that cannot be confirmed is not
         granted. The one form every scope check uses, so they cannot differ
         on that case.
+
+        The name is judged with the names it covers (#1149): every route
+        addresses the certificate by it and judges it, and deploy hooks set for
+        a domain answer to it, so a filter that read only the names covered
+        would give a key a certificate named apart that its routes refuse. For
+        a certificate served at its name, the name is its host.
         """
         try:
             names = self.names_covered(domain)
@@ -2228,7 +2420,7 @@ class CertificateManager:
             logger.warning("The names of the certificate for %s could not be read; "
                            "a scoped request for it is refused", scrub_log_value(domain))
             return False
-        return all(matches(name) for name in names)
+        return matches(domain) and all(matches(name) for name in names)
 
     @staticmethod
     def _holds_certificate_material(domain, directory):
@@ -2386,12 +2578,17 @@ class CertificateManager:
                 str(domain).replace(chr(10), ' ').replace(chr(13), ' '), e)
             return 'mismatched'
 
+        # The SubjectPublicKeyInfo bytes, as cert_import does: every algorithm has them, and
+        # they carry the algorithm too, so keys of two types never compare equal.
+        # public_numbers() exists for RSA, EC and DSA only, so a matching Ed25519 or ML-DSA
+        # pair was reported 'mismatched', which forces needs_renewal and reads as unusable.
+        spki = (serialization.Encoding.DER, serialization.PublicFormat.SubjectPublicKeyInfo)
         try:
-            matches = (private_key.public_key().public_numbers()
-                       == certificate.public_key().public_numbers())
+            matches = (private_key.public_key().public_bytes(*spki)
+                       == certificate.public_key().public_bytes(*spki))
         except Exception:
-            # Different key types have incomparable public_numbers; that is
-            # itself a mismatch.
+            # A key whose public half cannot be encoded is not one this
+            # certificate can be checked against: a mismatch.
             matches = False
         return 'present' if matches else 'mismatched'
 
@@ -2515,6 +2712,14 @@ class CertificateManager:
             storage_result = self._storage_retrieve(domain)
             if storage_result:
                 cert_files, metadata = storage_result
+                # The local metadata.json, whole, when there is one (#1425). Issuance and
+                # renewal write it and the backend's copy together, but an edit (a probe,
+                # a note, the tags, auto-renew, the DNS provider) writes only the local one:
+                # read from the backend, every edit was missing from the list until the
+                # next renewal. Whole rather than merged over the backend's, so a field the
+                # edit removed is not brought back from the stale copy. Renewal and the
+                # deployment check already read the local copy.
+                metadata = self._load_metadata(domain) or metadata
                 if 'cert.pem' in cert_files:
                     storage_key_state = self._storage_key_state(
                         domain, cert_files, metadata)
@@ -2607,6 +2812,11 @@ class CertificateManager:
         # without these the edit form would silently reset a non-default CA
         # or challenge type back to the global defaults.
         ca_provider = metadata.get('ca_provider')
+        # From a staging directory, which browsers do not trust. Before 2.12.0
+        # Let's Encrypt staging was ca_provider "letsencrypt" with this flag,
+        # and such a lineage still renews from staging (UX audit P22: only a
+        # production failure suggests testing with staging).
+        staging = metadata.get('staging') is True or ca_provider == 'letsencrypt_staging'
         challenge_type = metadata.get('challenge_type')
         account_id = metadata.get('account_id')
         if settings is None:
@@ -2653,9 +2863,9 @@ class CertificateManager:
             # (renewal_policy, #393): the threshold where it is meaningful for this lifetime,
             # the lifetime rule where it is not, the CA's recorded window within a floor.
             renewal_info = self._renewal_info_for(domain, cert, settings)
+            not_before = cert.not_valid_before_utc.replace(tzinfo=None)
             renew_instant, _ = renewal_policy.renews_at(
-                cert.not_valid_before_utc.replace(tzinfo=None), expiry_date,
-                renewal_threshold_days, renewal_info)
+                not_before, expiry_date, renewal_threshold_days, renewal_info)
 
             return {
                 'domain': domain,
@@ -2690,6 +2900,15 @@ class CertificateManager:
                                   or key_state in ('missing', 'mismatched')),
                 # The instant the sweep renews it at, so a client is told when, not only whether.
                 'renews_at': None if external else renewal_policy.stamp(renew_instant),
+                # How urgent it looks, from the same rule (#1429): the dashboard, the bell and
+                # the notifications read this rather than 30 and 7 days of their own, which made
+                # every 160-hour certificate critical from the moment it was issued. Time only:
+                # a key that is gone shows through `needs_renewal` and `private_key_state`.
+                'expiry_status': renewal_policy.expiry_status(
+                    not_before, expiry_date, renewal_threshold_days, now_utc,
+                    None if external else renew_instant),
+                'not_before': renewal_policy.stamp(not_before),
+                **_leaf_key(cert),
                 'private_key_present': _private_key_present(key_state),
                 'private_key_state': key_state,
                 'reissue_required': self._reissue_required(domain, key_state),
@@ -2699,6 +2918,7 @@ class CertificateManager:
                 'alias_dns_provider': alias_dns_provider,
                 'san_domains': san_domains,
                 'ca_provider': ca_provider,
+                'staging': staging,
                 'ca_account_id': metadata.get('ca_account_id'),
                 'imported_at': metadata.get('imported_at'),
                 'external': external,
@@ -2721,10 +2941,19 @@ class CertificateManager:
                 # What the CA's ARI endpoint said at the last sweep (#962),
                 # read from the record the sweep keeps — never fetched here.
                 'renewal_info': renewal_info,
+                # The last renewal of this certificate that failed, until a
+                # renewal replaces it (P37).
+                'last_renewal_attempt': self._last_renewal_attempt_for(domain, cert),
                 # The ACME profile it was issued with (#395), and when a renewal found the
                 # CA no longer offers it (the CA's default was issued instead).
                 'acme_profile': metadata.get('acme_profile'),
                 'acme_profile_withdrawn_at': metadata.get('acme_profile_withdrawn_at'),
+                # The address an IP certificate is for (#1130), read off its
+                # name; null for a domain certificate.
+                'ip_address': ip_for_cert_name(domain),
+                # Where it is served (#854): its address, the host its metadata
+                # names, or its name.
+                'host': certificate_host(domain, metadata),
             }
         except Exception as e:
             logger.error(f"Error parsing certificate for {domain}: {e}")
@@ -2744,6 +2973,7 @@ class CertificateManager:
             'seconds_left': None,
             'expired': None,
             'needs_renewal': True,
+            **_NO_KEY,
             'private_key_present': _private_key_present(key_state),
             'private_key_state': key_state,
             'reissue_required': self._reissue_required(domain, key_state),
@@ -2753,6 +2983,7 @@ class CertificateManager:
             'alias_dns_provider': alias_dns_provider,
             'san_domains': san_domains,
             'ca_provider': ca_provider,
+            'staging': staging,
             'ca_account_id': metadata.get('ca_account_id'),
             'imported_at': metadata.get('imported_at'),
             'external': external,
@@ -2768,10 +2999,14 @@ class CertificateManager:
             # A certificate that cannot be parsed cannot be named in ARI, so
             # there is no record that could belong to it.
             'renewal_info': None,
+            # Nor a fingerprint to tie a failed renewal to.
+            'last_renewal_attempt': None,
             # Nor a lifetime to renew within: it is due now (needs_renewal above).
             'renews_at': None,
             'acme_profile': metadata.get('acme_profile'),
             'acme_profile_withdrawn_at': metadata.get('acme_profile_withdrawn_at'),
+            'ip_address': ip_for_cert_name(domain),
+            'host': certificate_host(domain, metadata),
         }
 
     def _create_empty_cert_info(self, domain):
@@ -2792,7 +3027,13 @@ class CertificateManager:
             'seconds_left': None,
             'expired': None,
             'needs_renewal': False,
-            'dns_provider': dns_provider
+            **_NO_KEY,
+            'dns_provider': dns_provider,
+            # An IP certificate being issued is listed by its address too.
+            'ip_address': ip_for_cert_name(domain),
+            # Read off the name, like the rest of this branch, which touches
+            # no file: there is no certificate, and so no metadata, yet.
+            'host': certificate_host(domain),
         }
 
     def _quarantine_broken_lineage(self, cert_output_dir, domain):
@@ -2972,7 +3213,7 @@ class CertificateManager:
                           account_id, staging, ca_provider, ca_account_id,
                           domain_alias, alias_dns_provider, san_domains,
                           challenge_type, key_type, key_size, elliptic_curve,
-                          replace, acme_profile=None):
+                          replace, acme_profile=None, ip_identifier=None, host=None):
         """Validate and resolve everything an issuance needs, before any
         command is built (#666).
 
@@ -3017,16 +3258,31 @@ class CertificateManager:
         # Validate inputs
         if not domain or not email:
             raise ValueError("Domain and email are required")
-        
+
         ca_provider, staging, ca_account_config, used_ca_account_id = \
             self._resolve_ca(settings, ca_provider, ca_account_id, staging)
+
+        if ip_identifier:
+            # An IP identifier (#1130) dictates the shape of the request; see
+            # ip_certificate_refusal. Asked once the CA is resolved, since only
+            # Let's Encrypt issues for one.
+            refusal = ip_certificate_refusal(
+                ca_provider=ca_provider, challenge_type=challenge_type,
+                san_domains=san_domains, domain_alias=domain_alias,
+                alias_dns_provider=alias_dns_provider, acme_profile=acme_profile)
+            if refusal:
+                raise ValueError(refusal)
+            challenge_type = 'http-01'
+            acme_profile = 'shortlived'
 
         challenge_type, dns_provider, dns_config, strategy = \
             self._resolve_challenge_and_dns(
                 settings, domain, challenge_type, dns_provider, dns_config,
                 account_id, domain_alias, alias_dns_provider, ca_provider=ca_provider)
 
-        all_domains = _resolve_all_domains(domain, san_domains, challenge_type)
+        # What the CA is asked for: the host, which is the name unless the
+        # certificate is served elsewhere (#854). Paths keep the name.
+        all_domains = _resolve_all_domains(host or domain, san_domains, challenge_type)
 
         # Create output directory
         cert_dir = self.cert_dir
@@ -3054,6 +3310,7 @@ class CertificateManager:
             key_size=key_size,
             elliptic_curve=elliptic_curve,
             acme_profile=acme_profile,
+            ip_identifier=ip_identifier,
         )
 
     def _resolve_acme_profile(self, domain, replace, requested, ca_account_config):
@@ -3219,7 +3476,14 @@ class CertificateManager:
             ca_account_config or {}, staging, cert_dir, san_domains=san_list,
             key_type=key_type, key_size=key_size, elliptic_curve=elliptic_curve,
             acme_profile=prepared.acme_profile,
+            identifier=all_domains[0],
+            temp_files=artifacts.eab_config_files,
         )
+        # Masked in certbot's error text should it ever echo them (#666 S6).
+        # Read from the account, not from argv: the pair is no longer on it (#1461).
+        artifacts.eab_secrets = tuple(
+            value for value in builder.get_eab_credentials(ca_provider, ca_account_config or {})
+            if value)
 
         if replace:
             # If the existing lineage is broken (stale paths / non-symlink
@@ -3323,7 +3587,7 @@ class CertificateManager:
             return ''
         return f"\n\n{sentence}" if sentence else ''
 
-    def create_certificate(self, domain, email, dns_provider=None, dns_config=None, account_id=None, staging=False, ca_provider=None, ca_account_id=None, domain_alias=None, alias_dns_provider=None, san_domains=None, challenge_type=None, key_type=None, key_size=None, elliptic_curve=None, replace=False, csr_pem=None, *, renewal=False, acme_profile=None, imported_renewal_force=None):
+    def create_certificate(self, domain, email, dns_provider=None, dns_config=None, account_id=None, staging=False, ca_provider=None, ca_account_id=None, domain_alias=None, alias_dns_provider=None, san_domains=None, challenge_type=None, key_type=None, key_size=None, elliptic_curve=None, replace=False, csr_pem=None, *, renewal=False, acme_profile=None, imported_renewal_force=None, host=None):
         """Create SSL certificate using configurable CA with DNS challenge
 
         Args:
@@ -3374,6 +3638,10 @@ class CertificateManager:
                 None keeps ordinary issuance behavior, including renewal=True.
                 False resolves import metadata under the lock and checks the due date;
                 True does the same but bypasses the due-date gate.
+            host: Keyword-only; for a new certificate named apart from its
+                domain (#1149), the domain it is for: the CA is asked for it,
+                ``domain`` is the name, and the metadata records it as
+                ``host``. A reissue or renewal reads it from the metadata.
             replace: Reissue over the existing certbot lineage (#267). The
                 same ``--cert-name`` with a different ``-d`` set makes
                 certbot replace the lineage's domain set (expand AND
@@ -3386,6 +3654,26 @@ class CertificateManager:
                 omitting the flags makes certbot keep the existing key
                 type.
         """
+        # An IP-address identifier (#1130) is not a domain and cannot be the
+        # certificate's name on disk, so translate it once here, before the
+        # per-domain lock and everything built from `domain`. The lineage name
+        # becomes the derived `ip-<dashed>` segment (utils.cert_name_for_ip) and
+        # keys the lock, the directory, --cert-name and the metadata like any
+        # other name; the address itself is carried separately to the command
+        # builder as the certbot --ip-address identifier. A reissue, and the
+        # sweep's reissue from metadata, arrive with the derived name instead,
+        # which stands for the same address (utils.ip_for_cert_name): without
+        # that, a reissue asked the CA for `-d ip-<dashed>`, a DNS name that
+        # does not exist.
+        ip_identifier = None
+        address = domain if is_ip_identifier(domain) else ip_for_cert_name(domain)
+        if address:
+            ok, result = validate_ip_identifier(address)
+            if not ok:
+                raise ValueError(result)
+            ip_identifier = result
+            domain = cert_name_for_ip(result)
+
         # Path-safety gate at the sink. `domain` becomes cert_dir/<domain>/…,
         # the certbot --config-dir/--cert-name, and the target of
         # _seed_acme_account — and it keys the per-domain lock just below. Every
@@ -3458,6 +3746,10 @@ class CertificateManager:
                     'ca_provider', 'ca_account_id', 'domain_alias', 'alias_dns_provider',
                     'san_domains', 'challenge_type', 'key_type', 'key_size',
                     'elliptic_curve', 'acme_profile'))
+            # A reissue or a renewal asks the CA for where the certificate is
+            # served (#854): its address, or the host its metadata names. A new
+            # certificate has no metadata yet, and is asked for as requested.
+            host = ip_identifier or (self.certificate_host(domain) if replace else (host or domain))
             prepared = self._prepare_issuance(
                 domain=domain, email=email, dns_provider=dns_provider,
                 dns_config=dns_config, account_id=account_id, staging=staging,
@@ -3467,7 +3759,7 @@ class CertificateManager:
                 san_domains=san_domains, challenge_type=challenge_type,
                 key_type=key_type, key_size=key_size,
                 elliptic_curve=elliptic_curve, replace=replace,
-                acme_profile=acme_profile,
+                acme_profile=acme_profile, ip_identifier=ip_identifier, host=host,
             )
             email = (prepared.ca_account_config or {}).get('email') or email
             ca_provider = prepared.ca_provider
@@ -3506,7 +3798,7 @@ class CertificateManager:
             csr_output_dir = None
             if csr_pem is not None:
                 csr_path, all_domains = self._store_csr(
-                    domain, cert_output_dir, csr_pem)
+                    domain, cert_output_dir, csr_pem, host=host)
                 csr_output_dir = cert_output_dir / CSR_OUTPUT_DIRNAME
                 csr_output_dir.mkdir(parents=True, exist_ok=True)
                 # certbot REFUSES to overwrite the files it is told to write in
@@ -3529,18 +3821,7 @@ class CertificateManager:
 
             logger.info(f"Running certbot command for {domain} with {dns_provider}")
             # Redact sensitive arguments before logging
-            _redact = {'--eab-kid', '--eab-hmac-key', '--email'}
-            safe_cmd = []
-            skip_next = False
-            for part in certbot_cmd:
-                if skip_next:
-                    safe_cmd.append('***')
-                    skip_next = False
-                elif str(part) in _redact:
-                    safe_cmd.append(str(part))
-                    skip_next = True
-                else:
-                    safe_cmd.append(str(part))
+            safe_cmd = redact_command(certbot_cmd)
             logger.debug(f"Certbot command: {' '.join(safe_cmd)}")
 
             # build_certbot_command created the per-domain config dir; hand
@@ -3567,12 +3848,9 @@ class CertificateManager:
             if result.returncode != 0:
                 # One builder for create and renew (#666 S6): what is logged
                 # and what is raised are the same redacted text.
-                eab_secrets = tuple(
-                    certbot_cmd[certbot_cmd.index(flag) + 1]
-                    for flag in ('--eab-kid', '--eab-hmac-key') if flag in certbot_cmd)
                 raise RuntimeError(
                     self._certbot_failure(CREATION_FAILED, domain,
-                                          result, secrets=eab_secrets)
+                                          result, secrets=artifacts.eab_secrets)
                     + self._caa_explanation(ca_provider, all_domains, challenge_type))
             
             # Move certificates to standard location. Publish live/ to the flat
@@ -3664,6 +3942,10 @@ class CertificateManager:
             if domain_alias:
                 metadata['domain_alias'] = domain_alias
                 metadata['alias_dns_provider'] = alias_dns_provider or dns_provider
+            if host != certificate_host(domain):
+                # Named apart from its domain (#1149): where it is served, which
+                # every later reader asks of its metadata.
+                metadata['host'] = host
             
             # External storage is the disaster-recovery copy: if the local
             # cert_dir is on ephemeral storage and is lost, the cert is only
@@ -3698,7 +3980,9 @@ class CertificateManager:
                 'dns_provider': dns_provider,
                 'duration': duration,
                 'staging': staging,
-                'ca_provider': ca_provider
+                'ca_provider': ca_provider,
+                'ip_address': ip_identifier,
+                'host': host,
             }
             if storage_warning:
                 result['storage_warning'] = storage_warning
@@ -4300,6 +4584,35 @@ class CertificateManager:
         return result
 
 
+    _LINEAGE_SERVER = re.compile(r'^[ \t]*server[ \t]*=[ \t]*(\S+)[ \t]*$', re.M)
+
+    def _record_ca_from_lineage(self, domain, domain_dir, metadata):
+        """Fill ``ca_provider`` on a renewed certificate that never had one (#1383).
+
+        A certificate issued before the field existed renews through
+        ``certbot renew``, which does not pass through create_certificate, so
+        nothing ever wrote it. The CA that just renewed it is the server in
+        its own renewal configuration; it is recorded only when that server is
+        a directory the registry pins. Never the default CA: a certificate may
+        have come from another one, and a wrong CA saved is worse than none.
+        """
+        if metadata.get('ca_provider'):
+            return
+        try:
+            text = renewal_conf(domain_dir, domain).read_text(encoding='utf-8')
+        except OSError:
+            return
+        match = self._LINEAGE_SERVER.search(text)
+        builder = self.ca_manager or CAManager(self.settings_manager)
+        provider = builder.provider_for_directory(match.group(1)) if match else None
+        if provider:
+            metadata['ca_provider'] = provider
+            # A staging directory with no provider of its own (Google's) is
+            # recorded as the flag it has always been kept as, so a reissue
+            # does not take the lineage for production.
+            if builder.directory_is_staging(provider, match.group(1)):
+                metadata.setdefault('staging', True)
+
     def _publish_renewed_certificate(self, domain, domain_dir, metadata):
         """A renewal happened: publish it, stamp it, store it, report it.
 
@@ -4316,6 +4629,7 @@ class CertificateManager:
         # metadata once, with the resulting storage state (#423).
         metadata.pop('imported_at', None)
         metadata['renewed_at'] = utc_now_iso()
+        self._record_ca_from_lineage(domain, domain_dir, metadata)
         # Persist when there is metadata to update OR a warning to record: a
         # domain with no metadata.json would otherwise lose the only signal
         # that its external copy is stale.
@@ -4338,6 +4652,12 @@ class CertificateManager:
     # last lines are where certbot says what went wrong, the rest is progress.
     CERTBOT_STDOUT_TAIL_LINES = 20
     CERTBOT_DEBUG_LOG_BANNER = 'Saving debug log to '
+    # What certbot prints, on stdout, before the CA's reason for each failed
+    # identifier (certbot/_internal/auth_handler.py, _report_failed_authzrs).
+    CERTBOT_CA_PROBLEMS_MARKER = 'The Certificate Authority reported these problems'
+    # "Identifier:" since certbot 2.x; "Domain:" in the releases before it.
+    _CA_PROBLEM_NAME = re.compile(r'^\s*(?:Identifier|Domain):\s*(\S.*?)\s*$')
+    _CA_PROBLEM_DETAIL = re.compile(r'^\s*Detail:\s*(\S.*?)\s*$')
 
     @staticmethod
     def _certbot_silence(returncode):
@@ -4349,6 +4669,39 @@ class CertificateManager:
                 name = f'signal {-returncode}'
             return f'certbot was killed by {name} before it reported an error'
         return f'certbot exited with code {returncode} without reporting an error'
+
+    @classmethod
+    def _ca_problems(cls, stdout):
+        """The CA's reason for each identifier it refused, as "name: detail" lines.
+
+        On a failed authorization certbot writes "Some challenges have failed."
+        to stderr and the reason itself to stdout, through display_util.notify,
+        which a non-interactive certbot sends to sys.stdout (certbot 5.8.0,
+        main.py). The message was built from stderr alone, so it said "Some
+        challenges have failed" and dropped "DNS problem: NXDOMAIN looking up TXT
+        for _acme-challenge..." (#1427). Read only after certbot's own marker, so
+        other stdout narration is never taken for a CA's answer.
+        """
+        from .utils import sanitize_certbot_stderr
+        text = str(stdout or '')
+        if cls.CERTBOT_CA_PROBLEMS_MARKER not in text:
+            return ''
+        problems, name = [], None
+        for line in text.split(cls.CERTBOT_CA_PROBLEMS_MARKER, 1)[1].splitlines():
+            found = cls._CA_PROBLEM_NAME.match(line)
+            if found:
+                name = found.group(1)
+                continue
+            found = cls._CA_PROBLEM_DETAIL.match(line)
+            if found and name:
+                # Redacted on its own, before the name goes in front of it: the
+                # sanitiser's credential pattern is anchored at the start of a
+                # line, and "name: dns_..._token = x" no longer starts with it.
+                problem = f'{name}: {sanitize_certbot_stderr(found.group(1)).strip()}'
+                if problem not in problems:
+                    problems.append(problem)
+                name = None
+        return '\n'.join(problems)
 
     def _certbot_failure(self, prefix, domain, result, *, secrets=()):
         """The message for a certbot run that exited non-zero, logged and returned.
@@ -4384,6 +4737,11 @@ class CertificateManager:
             tail = sanitize_certbot_stderr(tail).strip()
             if tail:
                 detail += '. The last it printed:\n' + tail
+        # The CA's own reason first, so the first line of the message (and the
+        # list row, which shows 140 characters of it) says what went wrong.
+        problems = self._ca_problems(result.stdout)
+        if problems:
+            detail = problems + '\n' + detail
         for secret in secrets:
             if secret:
                 detail = detail.replace(secret, '***')
@@ -4487,7 +4845,7 @@ class CertificateManager:
             # sweep "did not consider" when it considered none would be noise.
             return {'checked': 0, 'renewed': 0, 'failed': 0,
                     'skipped_disabled': 0, 'skipped_invalid': 0,
-                    'skipped_not_due': 0, 'skipped_busy': 0,
+                    'not_due': 0, 'skipped_not_due': 0, 'skipped_busy': 0,
                     'unmanaged': 0, 'reregistered': 0, 'ari_advanced': 0,
                     'ari_postponed': 0, 'early_forced': 0, 'early_deferred': 0,
                     'reissue_required': 0, 'auto_reissued': 0,
@@ -4501,7 +4859,11 @@ class CertificateManager:
 
         summary = {'checked': 0, 'renewed': 0, 'failed': 0,
                    'skipped_disabled': 0, 'skipped_invalid': 0,
-                   'skipped_not_due': 0, 'skipped_busy': 0,
+                   # Left alone because CertMate's own rule says they are
+                   # not due yet: on most nights, most certificates (#1459).
+                   # `skipped_not_due` is narrower: a renewal CertMate asked
+                   # for that certbot declined.
+                   'not_due': 0, 'skipped_not_due': 0, 'skipped_busy': 0,
                    'unmanaged': 0, 'reregistered': 0,
                    # Renewals the CA's window brought forward, which the
                    # configured threshold would not have started tonight; and
@@ -4632,14 +4994,14 @@ class CertificateManager:
         self._mark_sweep_finished(summary, duration)
         logger.info(
             "Renewal check complete in %.1fs: %d checked, %d renewed, "
-            "%d failed, %d disabled, %d external, %d invalid, %d not-due, "
-            "%d busy, %d unmanaged, %d re-registered, %d need reissue, "
+            "%d failed, %d disabled, %d external, %d invalid, %d not due yet, "
+            "%d declined by certbot, %d busy, %d unmanaged, %d re-registered, %d need reissue, "
             "%d auto-reissued, %d early (forced), %d early deferred, "
             "%d brought forward by the CA, %d postponed by the CA",
             duration,
             summary['checked'], summary['renewed'], summary['failed'],
             summary['skipped_disabled'], summary['external'],
-            summary['skipped_invalid'],
+            summary['skipped_invalid'], summary['not_due'],
             summary['skipped_not_due'], summary['skipped_busy'],
             summary['unmanaged'], summary['reregistered'],
             summary['reissue_required'], summary['auto_reissued'],
@@ -4858,6 +5220,7 @@ class CertificateManager:
         else:
             due = timing['due'] or cert_info.get('private_key_state') in ('missing', 'mismatched')
         if not due:
+            summary['not_due'] += 1
             if timing and timing['postponed']:
                 summary['ari_postponed'] += 1
                 logger.info("%s would be due by %s, but its CA's renewal window says later; "
@@ -4895,6 +5258,7 @@ class CertificateManager:
                 logger.info(f"{domain} not yet due for renewal per certbot; will retry next run")
                 return False
             summary['renewed'] += 1
+            self.forget_renewal_failure(domain)
             if ari_advanced:
                 # Counted after the renewal, not before the attempt: the
                 # counter exists to attribute a renewal, so it must not report
@@ -4917,6 +5281,7 @@ class CertificateManager:
             # a failure, because the renewal did not happen.
             summary['reissue_required'] += 1
             logger.warning("%s", e)
+            self.record_renewal_failure(domain, e)
             self._audit_scheduled_renew(domain, 'failure', error=e)
             self._publish_failed_event(domain, e)
             return False
@@ -4936,6 +5301,8 @@ class CertificateManager:
         except Exception as e:
             summary['failed'] += 1
             logger.error(f"Failed to renew certificate for {domain}: {e}")
+            # Kept on the certificate (P37): nobody watched this one fail.
+            self.record_renewal_failure(domain, e)
             self._record_renewal_metrics(
                 domain, cert_info, False, time.time() - renew_started, error=e)
             self._audit_scheduled_renew(domain, 'failure', error=e)
@@ -5118,6 +5485,93 @@ class CertificateManager:
             return
         self._invalidate_certificate_info_cache(domain)
 
+    def record_renewal_failure(self, domain, error):
+        """Keep the renewal that just failed beside the certificate (P37).
+
+        With the hint the renewal job gives for the same error
+        (`failure_hints.renewal_failure`), so the dashboard says after a
+        reload, and for the sweep's failures, what the job's toast said.
+        Tied to the certificate it was about by its fingerprint.
+
+        Never raises: the renewal's own error is what the caller is owed, and
+        losing this record only loses the marker. The sweep calls this from
+        the arm that counts, audits and notifies a failure; a defect in what
+        is only a display record must not end the sweep for every certificate
+        after this one (the reasoning of `_renewal_info_for`), hence the
+        AttributeError and TypeError beside the I/O errors.
+        """
+        try:
+            directory = certificate_dir(self.cert_dir, domain)
+            message = str(error)
+            record = {
+                'attempted_at': renewal_policy.stamp(utc_now()),
+                'outcome': 'failed',
+                'error': message[:_RENEWAL_ERROR_KEPT],
+                'hint': renewal_failure(message, self._renewal_challenge_type(domain))['hint'],
+                'ca_failure': ca_failure(message),
+                'cert_sha256': _held_fingerprint(directory / 'cert.pem'),
+            }
+            self._atomic_json_write(directory / LAST_RENEWAL_ATTEMPT_FILE, record)
+            self._invalidate_certificate_info_cache(domain)
+        except (OSError, ValueError, TypeError, AttributeError) as e:
+            logger.warning("Could not record the failed renewal of %s: %s",
+                           domain, e.__class__.__name__)
+
+    def _renewal_challenge_type(self, domain):
+        """The challenge the certificate was issued with, else the instance
+        default: what the hint falls back on when certbot's message names
+        none (the same rule the API's renewal job uses)."""
+        challenge = (self._load_metadata(domain) or {}).get('challenge_type')
+        if isinstance(challenge, str) and challenge:
+            return challenge
+        return (self.settings_manager.load_settings() or {}).get('challenge_type', 'dns-01')
+
+    def forget_renewal_failure(self, domain):
+        """A renewal happened: the failure before it is no longer the news.
+        Never raises, for the reason `record_renewal_failure` gives. With no
+        record there is nothing to forget, and the cached answer stands."""
+        try:
+            (certificate_dir(self.cert_dir, domain) / LAST_RENEWAL_ATTEMPT_FILE).unlink()
+            self._invalidate_certificate_info_cache(domain)
+        except FileNotFoundError:
+            return
+        except (OSError, ValueError, TypeError, AttributeError) as e:
+            logger.warning("Could not clear the failed renewal of %s: %s",
+                           domain, e.__class__.__name__)
+
+    def _last_renewal_attempt_for(self, domain, cert):
+        """The failed renewal kept for *cert*, or None.
+
+        None when the record is about another certificate: a reissue or an
+        upload replaced the one that failed to renew. Never raises, for the
+        reason `_renewal_info_for` gives: this runs inside
+        `_parse_certificate_info`'s try.
+        """
+        cert_dir = getattr(self, 'cert_dir', None)
+        if cert_dir is None:
+            return None
+        # Only a file inside cert_dir: the name comes from the certificate
+        # listing, but this read must not trust that (CodeQL py/path-injection).
+        path = os.path.realpath(certificate_dir(cert_dir, domain) / LAST_RENEWAL_ATTEMPT_FILE)
+        if not path.startswith(os.path.realpath(cert_dir) + os.sep):
+            return None
+        try:
+            with open(path, encoding='utf-8') as handle:
+                record = json.load(handle)
+        except (OSError, ValueError):
+            return None
+        if not isinstance(record, dict):
+            return None
+        if record.get('cert_sha256') != cert.fingerprint(hashes.SHA256()).hex():
+            return None
+        attempt = {key: record.get(key) for key in LAST_RENEWAL_ATTEMPT_FIELDS}
+        # Classified from the whole error when it was recorded (the record keeps
+        # only its first 2000 characters); a record from before the field is
+        # classified from what it kept.
+        attempt['ca_failure'] = (record['ca_failure'] if 'ca_failure' in record
+                                 else ca_failure(attempt.get('error')))
+        return attempt
+
     def _renewal_info_for(self, domain, cert, settings):
         """The recorded ARI answer for *cert*, or None — never fetched here.
 
@@ -5279,6 +5733,13 @@ class CertificateManager:
         try:
             if not self.settings_manager.update(_add, reason='sweep_reregistered'):
                 raise RuntimeError('Renewal registration was not saved')
+            # A save can succeed and still not keep the entry: the save drops
+            # one whose name it does not accept, and answers True. Counting
+            # that as re-registered is a false success, repeated after every
+            # renewal; so the entry is looked for where it was written.
+            stored = self.settings_manager.load_settings().get('domains') or []
+            if not any(entry_domain(entry) == domain for entry in stored):
+                raise RuntimeError('The saved settings do not keep the entry')
         except Exception as e:
             logger.error(
                 "Renewed %r but could not re-register it in settings (%s); it "

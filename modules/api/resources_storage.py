@@ -5,6 +5,7 @@ unchanged; what used to be captured from the enclosing scope now arrives as an
 explicit `ApiContext`, which is what makes them importable — and therefore
 testable — without constructing the whole manager graph.
 """
+from functools import wraps
 from pathlib import Path
 
 from flask import request
@@ -31,6 +32,34 @@ def _local_dir(ctx, config):
         return manager.local_cert_dir(config or {})
     return Path((config or {}).get('cert_dir') or 'certificates')
 
+def _cert_dirs(node):
+    """Every cert_dir a request body names, at any depth: the settings form,
+    a connection test and a migration each nest it differently."""
+    if isinstance(node, dict):
+        for key, value in node.items():
+            if key == 'cert_dir' and isinstance(value, str):
+                yield value.strip()
+            else:
+                yield from _cert_dirs(value)
+    elif isinstance(node, list):
+        for item in node:
+            yield from _cert_dirs(item)
+
+
+def refuses_published_cert_dir(view):
+    """400 for a request that names a local cert_dir inside the directory
+    served at /static/, before the view writes, tests or migrates anything."""
+    @wraps(view)
+    def guarded(*args, **kwargs):
+        from ..core.storage_backends import publicly_served
+        for chosen in _cert_dirs(request.get_json(silent=True)):
+            if chosen and publicly_served(chosen):
+                return {'error': f'cert_dir {chosen!r} is inside the directory this server publishes '
+                                 'at /static/ to anyone: the private keys would be downloadable there',
+                        'code': 'CERT_DIR_PUBLISHED'}, 400
+        return view(*args, **kwargs)
+    return guarded
+
 def _local_storage_update(data):
     """The local_filesystem part of a storage settings save.
 
@@ -45,6 +74,89 @@ def _local_storage_update(data):
     """
     chosen = (data.get('cert_dir') or '').strip()
     return {'cert_dir': chosen} if chosen else {}
+
+# Where each optional backend's SDK comes from (docs/storage.md, "Backends").
+SDK_REQUIREMENTS = {
+    'azure_keyvault': 'requirements-azure-storage.txt',
+    'aws_secrets_manager': 'requirements-aws-storage.txt',
+    'hashicorp_vault': 'requirements-vault-storage.txt',
+    'infisical': 'requirements-infisical-storage.txt',
+}
+
+
+class SavedSecretWithheld(ValueError):
+    """A saved secret was not used, because the request names another address for it."""
+
+
+# The field naming where a backend sends its secret itself, rather than a signature over it
+# (SigV4 for S3 and Secrets Manager) or to its identity provider (Azure): the Vault token goes
+# to vault_url in a header, Infisical's client credentials to site_url. A saved secret is reused
+# only for the address it was saved for, with that address's default when none is stored.
+_SECRET_DESTINATION = {
+    'hashicorp_vault': ('vault_url', None),
+    'infisical': ('site_url', 'https://app.infisical.com'),
+}
+
+
+def _saved_storage_config(ctx, backend_type):
+    """The saved configuration of *backend_type*, nested or in the legacy flat shape, or {}."""
+    stored = (ctx.settings.load_settings() or {}).get('certificate_storage') if ctx.settings else None
+    if not isinstance(stored, dict):
+        return {}
+    if isinstance(stored.get(backend_type), dict):
+        return stored[backend_type]
+    if stored.get('backend') == backend_type:
+        # The flat shape keeps the other backends' blocks beside its own keys: not this one's.
+        return {k: v for k, v in stored.items() if k != 'backend' and not isinstance(v, dict)}
+    return {}
+
+
+def _form_over_saved_config(ctx, backend_type, config):
+    """The form's configuration over the saved one, as saving merges it (#1424).
+
+    The settings page never sends a saved secret back to the browser, so after a reload its
+    secret fields are empty, and Test Connection and Migrate built the backend from the form
+    alone: both refused until the token was typed again. Saving already reads an empty or
+    masked secret as "keep the stored one" (_strip_masked_values); these do the same now.
+    """
+    from ..core.settings import _deep_merge_dict, _is_secret_key, _strip_masked_values
+    form = _strip_masked_values(dict(config)) if isinstance(config, dict) else {}
+    if backend_type == 'local_filesystem':
+        # Nothing secret to bring back, and the saved settings have no business in a
+        # backend whose constructor logs what it was given.
+        return form
+    saved = _saved_storage_config(ctx, backend_type)
+    field, default = _SECRET_DESTINATION.get(backend_type, (None, None))
+    if field and (form.get(field) or default) != (saved.get(field) or default):
+        missing = sorted(k for k in saved if _is_secret_key(k) and saved[k] and not form.get(k))
+        if missing:
+            raise SavedSecretWithheld(
+                f'The saved {", ".join(missing)} is only used with the {field} it was saved for. '
+                f'Enter it to use {form.get(field)}.')
+        return form
+    return _deep_merge_dict(saved, form)
+
+
+def _migration_failure_message(error):
+    if isinstance(error, SavedSecretWithheld):
+        return f'Migration failed: {error}'
+    return f'Migration failed ({type(error).__name__}). See server logs for details.'
+
+
+def _test_failure(backend_type, error):
+    """The answer to a Test Connection that failed: the exception's type only, since the
+    message can carry tenant ids and request ids; for a missing SDK, which file installs it,
+    which carries nothing secret and is the whole answer (#1422)."""
+    if isinstance(error, SavedSecretWithheld):
+        message = str(error)
+    elif isinstance(error, ImportError) and backend_type in SDK_REQUIREMENTS:
+        message = (f'The {backend_type} backend needs a Python package this installation does '
+                   f'not have. Install {SDK_REQUIREMENTS[backend_type]} (docs/storage.md, '
+                   f'"Adding a backend\'s SDK").')
+    else:
+        message = f'Connection test failed ({type(error).__name__}). See server logs for details.'
+    return {'success': False, 'message': message, 'backend': backend_type}
+
 
 def create_storage_resources(api, models, ctx: ApiContext) -> dict:
     """Build the storage-backend resources against *ctx*."""
@@ -92,6 +204,7 @@ def create_storage_resources(api, models, ctx: ApiContext) -> dict:
         @api.doc(security='Bearer')
         @ctx.auth.require_role('admin')
         @api.expect(models['storage_config_model'])
+        @refuses_published_cert_dir
         def post(self):
             """Update storage backend configuration"""
             try:
@@ -193,6 +306,7 @@ def create_storage_resources(api, models, ctx: ApiContext) -> dict:
         # configuration and the server connects with it.
         @ctx.auth.require_role('admin')
         @api.expect(models['storage_test_config_model'])
+        @refuses_published_cert_dir
         def post(self):
             """Test storage backend connection"""
             try:
@@ -209,6 +323,7 @@ def create_storage_resources(api, models, ctx: ApiContext) -> dict:
 
                 # Test connection based on backend type
                 try:
+                    config = _form_over_saved_config(ctx, backend_type, config)
                     if backend_type == 'local_filesystem':
                         test_backend = LocalFileSystemBackend(
                             _local_dir(ctx, config))
@@ -231,12 +346,13 @@ def create_storage_resources(api, models, ctx: ApiContext) -> dict:
                     else:
                         return {'error': 'Invalid backend type'}, 400
 
-                    # S3 and Secrets Manager public list_certificates() turn
-                    # failures into [] for callers. The Test button must not
-                    # report IAM/STS permission failures as an empty store.
-                    domains = (test_backend._list_certificates_attempt()
-                               if backend_type in ('s3_compatible', 'aws_secrets_manager')
-                               else test_backend.list_certificates())
+                    # Every remote backend's public list_certificates() turns a
+                    # failure into [] for the callers that must keep going. The
+                    # Test button must not: it answered "Successfully connected"
+                    # for a Vault host that does not exist, a token of `x` and an
+                    # image without hvac (#1422). Ask the attempt, which raises.
+                    lister = getattr(test_backend, '_list_certificates_attempt', None)
+                    domains = lister() if lister else test_backend.list_certificates()
 
                     # When the Azure Key Vault backend is configured to write
                     # Certificate objects, the Service Principal also needs
@@ -259,11 +375,7 @@ def create_storage_resources(api, models, ctx: ApiContext) -> dict:
                     # return the exception type to the client to avoid leaking
                     # those identifiers to anyone who can hit the test endpoint.
                     logger.error(f"Storage backend connection test failed: {test_error}")
-                    return {
-                        'success': False,
-                        'message': f'Connection test failed ({type(test_error).__name__}). See server logs for details.',
-                        'backend': backend_type
-                    }
+                    return _test_failure(backend_type, test_error)
 
             except Exception as e:
                 logger.error(f"Error testing storage backend: {e}")
@@ -273,6 +385,7 @@ def create_storage_resources(api, models, ctx: ApiContext) -> dict:
         @api.doc(security='Bearer')
         @ctx.auth.require_role('admin')
         @api.expect(models['storage_migration_config_model'])
+        @refuses_published_cert_dir
         def post(self):
             """Migrate certificates between storage backends.
 
@@ -352,6 +465,8 @@ def create_storage_resources(api, models, ctx: ApiContext) -> dict:
                 target_config = _resolve_config(target_backend_type, target_raw)
 
                 try:
+                    source_config = _form_over_saved_config(ctx, source_backend_type, source_config)
+                    target_config = _form_over_saved_config(ctx, target_backend_type, target_config)
                     source_backend = _build_backend(source_backend_type, source_config)
                     target_backend = _build_backend(target_backend_type, target_config)
 
@@ -368,11 +483,14 @@ def create_storage_resources(api, models, ctx: ApiContext) -> dict:
 
                     if ctx.audit:
                         user = getattr(request, 'current_user', None) or {}
+                        # A migration that left a certificate behind is not a
+                        # success: the trail said `success` with `successful: 0,
+                        # failed: 3` (#1422).
                         ctx.audit.log_operation(
                             operation='migrate',
                             resource_type='storage',
                             resource_id=f"{source_backend_type}_to_{target_backend_type}",
-                            status='success',
+                            status='success' if failed == 0 else 'failure',
                             details={
                                 'source_backend': source_backend_type,
                                 'target_backend': target_backend_type,
@@ -382,6 +500,8 @@ def create_storage_resources(api, models, ctx: ApiContext) -> dict:
                             },
                             user=user.get('username'),
                             ip_address=request.remote_addr,
+                            error=(f'{failed} of {total} certificates were not migrated'
+                                   if failed else None),
                         )
 
                     return {
@@ -416,7 +536,7 @@ def create_storage_resources(api, models, ctx: ApiContext) -> dict:
                         )
                     return {
                         'success': False,
-                        'message': f'Migration failed ({type(migration_error).__name__}). See server logs for details.',
+                        'message': _migration_failure_message(migration_error),
                         'source_backend': source_backend_type,
                         'target_backend': target_backend_type,
                     }, 500

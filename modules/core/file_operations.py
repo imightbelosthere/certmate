@@ -8,6 +8,7 @@ import io
 import os
 import re
 import json
+import sqlite3
 import tempfile
 import zipfile
 from datetime import UTC, datetime, timedelta, timezone
@@ -58,7 +59,32 @@ _PRIVATE_KEY_FILE_RE = re.compile(
 # entry, which passes the deploy-hook revalidation gate. Honouring a
 # "data/settings.json" member would let a tampered archive write settings
 # straight to disk around that gate.
-_BACKUP_DATA_SUBTREES = ('certs', 'audit', 'inventory')
+# 'acme' carries the ACME server's accounts and orders (#476).
+_BACKUP_DATA_SUBTREES = ('certs', 'audit', 'inventory', 'acme')
+
+# A SQLite file copied byte for byte while another thread writes it can be
+# a database that does not open, and its -journal, -wal or -shm companion
+# only means something next to the exact file it was written beside. So a
+# backup takes each database through SQLite's online backup, which reads a
+# consistent state, and leaves the companions out.
+_SQLITE_SUFFIX = '.db'
+_SQLITE_COMPANIONS = ('.db-journal', '.db-wal', '.db-shm')
+
+
+def _sqlite_snapshot(path):
+    """A consistent copy of the SQLite database at *path*, as bytes."""
+    with tempfile.TemporaryDirectory() as scratch:
+        target = Path(scratch) / 'snapshot.db'
+        source = sqlite3.connect(Path(path).resolve().as_uri() + '?mode=ro', uri=True)
+        try:
+            copy = sqlite3.connect(target)
+            try:
+                source.backup(copy)
+            finally:
+                copy.close()
+        finally:
+            source.close()
+        return target.read_bytes()
 
 # Key material: what a share-safe (include_secrets=False) backup must NOT carry.
 # The settings tree was masked since the May 2026 audit, but the archive still
@@ -108,6 +134,36 @@ def _safe_backup_reason(reason) -> str:
 # use, not on memory.
 _MAX_DATA_ENTRY_BYTES = 512 * 1024 * 1024
 
+# Ceiling on everything one restore may write, all members together. Each member
+# is bounded and the archive is bounded compressed, but deflate packs zeros about
+# a thousand to one, so without a total a file the ingest cap lets through
+# (40 MB) restores to tens of gigabytes. Measured: 0.56 MB zipped, 540 MiB
+# written, restore returned True. 2 GiB is above the 512 MiB audit log plus every
+# key and certificate of a large instance; CERTMATE_RESTORE_MAX_BYTES moves it.
+_MAX_RESTORE_BYTES = 2 * 1024 * 1024 * 1024
+
+
+def _restore_ceiling():
+    """The byte ceiling of one restore: CERTMATE_RESTORE_MAX_BYTES when it is a positive integer, else the default."""
+    try:
+        configured = int(os.getenv('CERTMATE_RESTORE_MAX_BYTES', ''))
+    except ValueError:
+        return _MAX_RESTORE_BYTES
+    return configured if configured > 0 else _MAX_RESTORE_BYTES
+
+
+class _RestoreBudget:
+    """What one restore may still write; every member draws on the same account."""
+
+    def __init__(self, total):
+        self.total = total
+        self.remaining = total
+
+    def spend(self, size):
+        self.remaining -= size
+        if self.remaining < 0:
+            raise ValueError(f'the restore would write more than {self.total} bytes in all')
+
 
 class RestoreIncompleteError(RuntimeError):
     """A restore extracted some entries but not all of them.
@@ -130,7 +186,7 @@ class RestoreIncompleteError(RuntimeError):
         )
 
 
-def _extract_zip_member_atomically(zipf, file_info, target_path, max_bytes):
+def _extract_zip_member_atomically(zipf, file_info, target_path, max_bytes, budget=None):
     """Extract one archive member to *target_path* without ever leaving it in
     a half-written state.
 
@@ -175,6 +231,8 @@ def _extract_zip_member_atomically(zipf, file_info, target_path, max_bytes):
                 if not chunk:
                     break
                 written += len(chunk)
+                if budget is not None:
+                    budget.spend(len(chunk))
                 if written > max_bytes:
                     # The header size can understate the real size; this is the
                     # check that actually holds. Treated as a failure, not a
@@ -219,6 +277,11 @@ _BACKUP_ENC_KDF_ITERATIONS = 600_000  # OWASP 2023 floor for PBKDF2-SHA256
 
 def _backup_passphrase():
     return os.environ.get(BACKUP_PASSPHRASE_ENV, '')
+
+
+def backup_passphrase_configured() -> bool:
+    """Whether backups are encrypted at rest, so a complete one is safe to keep."""
+    return bool(_backup_passphrase())
 
 
 def _derive_backup_key(passphrase: str, salt: bytes, iterations: int) -> bytes:
@@ -497,7 +560,8 @@ class FileOperations:
                 subtree_dir = self.data_dir / subtree
                 if not subtree_dir.is_dir():
                     continue
-                data_files.extend(f for f in subtree_dir.rglob("*") if f.is_file())
+                data_files.extend(f for f in subtree_dir.rglob("*")
+                                  if f.is_file() and not f.name.endswith(_SQLITE_COMPANIONS))
 
             settings_to_write = settings_data if include_secrets else self._mask_settings_secrets(settings_data)
 
@@ -569,7 +633,11 @@ class FileOperations:
                     if exclude_keys and _is_key_material(data_file):
                         key_files_excluded += 1
                         continue
-                    zipf.write(data_file, f"data/{data_file.relative_to(self.data_dir)}")
+                    arc_path = f"data/{data_file.relative_to(self.data_dir)}"
+                    if data_file.suffix == _SQLITE_SUFFIX:
+                        zipf.writestr(arc_path, _sqlite_snapshot(data_file))
+                    else:
+                        zipf.write(data_file, arc_path)
 
                 # Manifest, in both places it lives, with the final count.
                 metadata["key_files_excluded"] = key_files_excluded
@@ -882,7 +950,13 @@ class FileOperations:
             # List unified backups (only format)
             unified_backup_dir = self.backup_dir / "unified"
             if unified_backup_dir.exists():
-                for backup_file in sorted(unified_backup_dir.glob("backup_*.zip*")):
+                # Newest first: the settings page shows the first eight, and
+                # oldest first hid the backup just made behind "Show more" once
+                # automatic backups had piled up (UX audit, 2026-11-17: 28 after
+                # an hour). The name starts with the UTC time it was made
+                # (%Y%m%d_%H%M%S_%f), which a copy or a restore does not change
+                # the way it changes the file's mtime.
+                for backup_file in sorted(unified_backup_dir.glob("backup_*.zip*"), reverse=True):
                     try:
                         stat = backup_file.stat()
                         metadata = {"size": stat.st_size,
@@ -1152,6 +1226,7 @@ class FileOperations:
             # Extract unified backup
             self.last_restore_error = None
             self.last_restore_keyless = []
+            budget = _RestoreBudget(_restore_ceiling())
             with zipfile.ZipFile(backup_path, 'r') as zipf:
                 # Gate 0: a share-safe archive carries no private keys. Laid
                 # over an instance that has certificates it would replace
@@ -1302,7 +1377,7 @@ class FileOperations:
                         # The promoted file is 0600.
                         try:
                             _extract_zip_member_atomically(
-                                zipf, file_info, target_path, max_entry_size)
+                                zipf, file_info, target_path, max_entry_size, budget)
                         except Exception as e:
                             logger.error(
                                 f"Error extracting {file_info.filename}: {e} "
@@ -1387,7 +1462,7 @@ class FileOperations:
                         try:
                             _extract_zip_member_atomically(
                                 zipf, file_info, target_path,
-                                _MAX_DATA_ENTRY_BYTES)
+                                _MAX_DATA_ENTRY_BYTES, budget)
                         except Exception as e:
                             logger.error(
                                 f"Error extracting {file_info.filename}: {e} "

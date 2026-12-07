@@ -11,10 +11,10 @@ from ..core.cert_service import CertificateNamesTaken, CertificateService, Domai
 from ..core.audit_context import audit_context_from_request
 from ..core.cert_import import (
     INVALID_IMPORT_BUNDLE, MAX_IMPORT_PEM_BYTES, CertificateImportError, preview_import_certificate,
-    validate_import_bundle, validate_import_renewability,
+    validate_external_identity, validate_import_bundle, validate_import_renewability,
 )
 from modules.core.auth import not_for_domain_restricted_keys
-from modules.core.request_fields import json_booleans
+from modules.core.request_fields import json_bool, json_booleans
 from modules.core.structured_logging import scrub_log_value
 
 
@@ -42,17 +42,36 @@ def preview_certificate_import_web():
     data = request.get_json(silent=True)
     if not isinstance(data, dict):
         return jsonify({'error': 'A JSON object is required'}), 400
+    # An external certificate is checked as its import checks it (#1538):
+    # whether CertMate could renew it is not asked of one it never renews.
+    external, error = json_bool(data, 'external', default=False)
+    if error:
+        return jsonify({'error': error}), 400
     try:
         result = preview_import_certificate(data.get('certificate'))
         if data.get('chain') is not None or data.get('private_key') is not None:
             bundle = validate_import_bundle(data.get('certificate'), data.get('chain'), data.get('private_key'))
-            validate_import_renewability(bundle)
+            (validate_external_identity if external else validate_import_renewability)(bundle)
             result['validated'] = True
         return jsonify(result)
     except CertificateImportError as error:
         return jsonify({'error': str(error)}), 400
     except (ValueError, x509.DuplicateExtension, UnsupportedAlgorithm):
         return jsonify({'error': INVALID_IMPORT_BUNDLE}), 400
+
+
+def _record_batch_download(audit_logger, included, user):
+    """One Activity entry for a batch download request, naming the
+    certificates the archive holds (#1511, P24). It never holds a key: the
+    batch is fullchain.pem only, by design."""
+    if not audit_logger:
+        return
+    audit_logger.log_operation(
+        operation='batch_download', resource_type='certificates',
+        resource_id=', '.join(included) or 'none', status='success',
+        details={'domains': included, 'count': len(included),
+                 'file_type': 'zip of fullchain.pem', 'key_included': False},
+        user=user.get('username'), ip_address=request.remote_addr)
 
 
 def _refusal(error):
@@ -191,6 +210,7 @@ def register_cert_routes(app, managers, require_web_auth, auth_manager,
             user = getattr(request, 'current_user', None) or {}
             scope = user.get('allowed_domains')
 
+            included = []
             with zipfile.ZipFile(temp_zip.name, 'w') as zf:
                 for domain in domains:
                     cert_dir, error = _sanitize_domain(domain, file_ops.cert_dir)
@@ -218,6 +238,9 @@ def register_cert_routes(app, managers, require_web_auth, auth_manager,
                     cert_path = cert_dir / 'fullchain.pem'
                     if cert_path.exists():
                         zf.write(str(cert_path), arcname=f"{cert_dir.name}.crt")
+                        included.append(cert_dir.name)
+
+            _record_batch_download(audit_logger, included, user)
 
             @after_this_request
             def cleanup(response):

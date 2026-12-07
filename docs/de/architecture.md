@@ -1,6 +1,6 @@
 # CertMate Architektur
 
-<!-- CERTMATE-TRANSLATED-FROM 16b7294196819288 -->
+<!-- CERTMATE-TRANSLATED-FROM 017ac1230cadbab9 -->
 
 Dieses Dokument beschreibt die vollständige Architektur von CertMate — sowohl das Hauptsystem für Server-Zertifikate als auch das Teilsystem für Client-Zertifikate.
 
@@ -137,7 +137,7 @@ CertMateApp (main application)
      --email {email}
      --{dns_plugin} --{dns_plugin}-credentials {cred_file}
      --{dns_plugin}-propagation-seconds {timeout}
-     --eab-kid/--eab-hmac-key (if required)
+     -c {eab_config_file} (if EAB is required: a 0600 file, never on the command line)
      -d {domain}
 7. Create temporary DNS credentials file (600 permissions)
 8. Execute certbot (30-minute timeout)
@@ -791,7 +791,7 @@ Jedes Zertifikat besitzt eine `metadata.json`-Datei mit folgenden Inhalten:
 
 ### Automatische Erneuerung
 
-- **Geplant**: Täglich, Server-Zertifikate zwischen 01:00 und 03:00 Uhr (02:00 Uhr mit bis zu einer Stunde zufälliger Abweichung in beide Richtungen), Client-Zertifikate zwischen 02:00 und 04:00 Uhr
+- **Geplant**: Täglich, in UTC: Server-Zertifikate zwischen 02:00 und 03:00 Uhr (02:00 Uhr mit bis zu einer Stunde zufälliger Verzögerung), Client-Zertifikate zwischen 03:00 und 04:00 Uhr
 - **Wann**: Standardmäßig 30 Tage vor Ablauf (`renewal_threshold_days`), bei einem Zertifikat mit weniger als 60 Tagen Laufzeit bei einem verbleibenden Drittel der Laufzeit (unter 10 Tagen bei der Hälfte), oder dort, wo das Erneuerungsfenster der CA (ARI) die Erneuerung ansetzt; siehe [die Anleitung](./guide.md#wann-ein-zertifikat-erneuert-wird)
 - **Fehlertolerant**: Setzt bei Fehlern fort und protokolliert zur Überprüfung
 

@@ -10,9 +10,14 @@
 #   scripts/release.sh prepare X.Y.Z [--skip-real-cert "reason"] [--allow-stale-base "reason"] [--dry-run]
 #       Validate + run every gate, then (unless --dry-run) branch off main,
 #       bump the version, commit, push and open the release PR.
+#       The notes (docs/releases/vX.Y.Z.md) and RELEASE_NOTES.md are written first and may
+#       stay uncommitted: they are the only files prepare accepts dirty, and they go in
+#       the release PR with the version bump, so main never names an unreleased version.
 #   scripts/release.sh publish X.Y.Z
 #       After that PR is merged to main: tag vX.Y.Z and create the GH release
-#       from docs/releases/vX.Y.Z.md. Run this only once CI is green.
+#       from docs/releases/vX.Y.Z.md. Run this only once CI is green. Then open
+#       a draft pull request on the website with the version and a card
+#       drafted from the notes (site_pr, below).
 #
 # Gates (prepare): flake8 (syntax/undefined), the three budgets (complexity, exceptions, ruff),
 # bandit, unit+integration suite,
@@ -23,7 +28,7 @@
 set -euo pipefail
 
 # --- setup --------------------------------------------------------------------
-cd "$(dirname "$0")/.."
+cd "$(dirname "${BASH_SOURCE[0]}")/.."
 ROOT="$(pwd)"
 PY="${ROOT}/.venv/bin/python"
 [ -x "$PY" ] || PY="python3"
@@ -96,6 +101,22 @@ version_gt() {  # $1 > $2 ?
   [ "$1" != "$2" ] && [ "$(printf '%s\n%s\n' "$1" "$2" | sort -V | tail -1)" = "$1" ]
 }
 
+# The notes of the release and the index generated from them are the only files
+# `prepare` accepts uncommitted. They travel in the release PR, with the version
+# bump, so that main never announces a version that has not been released: when
+# they were merged first, main said "v2.55.2" for as long as the gates took
+# (days, once, while a CA was unreachable). Anything else uncommitted is refused.
+dirty_outside_the_notes() {  # $1 = version; print every uncommitted path that is not one of them
+  local version="$1" line path
+  while IFS= read -r line; do
+    path="${line:3}"
+    case "$path" in
+      "docs/releases/v${version}.md"|"RELEASE_NOTES.md") ;;
+      *) echo "$line" ;;
+    esac
+  done < <(git status --porcelain --untracked-files=all)
+}
+
 # --- prepare ------------------------------------------------------------------
 cmd_prepare() {
   local version="" skip_reason="" stale_base_reason="" dry=0
@@ -113,7 +134,9 @@ cmd_prepare() {
 
   info "Preconditions"
   [ -f modules/__init__.py ] || die "run from the repo root"
-  [ -z "$(git status --porcelain)" ] || die "working tree is dirty - commit or stash first"
+  local stray; stray="$(dirty_outside_the_notes "$version")"
+  [ -z "$stray" ] || die "working tree is dirty - commit or stash first (only $(notes_file "$version") and RELEASE_NOTES.md may be uncommitted: they go in the release PR):
+$stray"
   git fetch origin --quiet
   git rev-parse --verify origin/main >/dev/null 2>&1 || die "no origin/main"
   # The gates below run against the CHECKED-OUT tree, but the real-cert policy
@@ -136,11 +159,11 @@ then re-run prepare."
   version_gt "$version" "$cur" || die "version $version is not greater than current $cur"
 
   info "$(notes_file "$version") must exist"
-  [ -f "$(notes_file "$version")" ] || die "no $(notes_file "$version") - write the notes first"
+  [ -f "$(notes_file "$version")" ] || die "no $(notes_file "$version") - write the notes first (they may stay uncommitted: prepare puts them in the release PR)"
   [ -n "$(notes_section "$version")" ] || die "$(notes_file "$version") is empty"
   emoji_scan "$(notes_file "$version")" || die "emoji in $(notes_file "$version") (arrows/em-dash are fine)"
   info "the generated index is current"
-  "$PY" scripts/build_release_index.py --check || die "RELEASE_NOTES.md is stale - run scripts/build_release_index.py and commit it"
+  "$PY" scripts/build_release_index.py --check || die "RELEASE_NOTES.md is stale - run scripts/build_release_index.py (it goes in the release PR)"
 
   info "Real-cert policy (path-aware)"
   local last_tag changed touches=0
@@ -199,6 +222,7 @@ $(echo "$changed" | grep -E "$SENSITIVE_RE" | sed 's/^/  /')"
         tests/test_health_ready_e2e.py tests/test_cert_lifecycle.py tests/test_async_issuance_e2e.py \
         tests/test_ari_staging_e2e.py tests/test_renewal_uses_todays_settings_e2e.py \
         tests/test_ca_account_email_e2e.py tests/test_acme_profiles_e2e.py \
+        tests/test_a_certificate_named_apart_e2e.py \
         -p no:cacheprovider'
   fi
   # The Dockerfile pins its base by digest and nothing moves the pin, so the image a release
@@ -345,7 +369,7 @@ real-cert E2E skipped (non-issuance change): $skip_reason"
   # the commit produced a release PR whose own CI failed on the version-
   # consistency test — a gate the local run cannot catch, because the bump
   # happens after the gates.
-  git add modules/__init__.py package.json package-lock.json README.dockerhub.md charts/certmate/Chart.yaml deploy/docker-compose.yml SECURITY.md docs/README.md docs/*/README.md
+  git add "$(notes_file "$version")" RELEASE_NOTES.md modules/__init__.py package.json package-lock.json README.dockerhub.md charts/certmate/Chart.yaml deploy/docker-compose.yml SECURITY.md docs/README.md docs/*/README.md
   # No co-author trailer. This commit is generated by this script — it bumps
   # version strings from a template — so attributing it to whoever or whatever
   # happened to type `release.sh prepare` states something that is not true,
@@ -446,11 +470,59 @@ else:
   info "GH release"
   printf '%s\n' "$notes" | gh release create "v$version" --title "$title" --notes-file - --latest
   info "Released v$version"
+  site_pr "$version"
+}
+
+# --- the website ----------------------------------------------------------------
+# certmate.org states the current version and lists releases as cards, and
+# nothing here moved them: after v2.61.1 and v2.62.0 the site still announced
+# v2.61.0 until its own daily check opened an issue. So publish ends by opening
+# a DRAFT pull request on the website with the version and a card drafted from
+# the notes (scripts/site_release.py). It is a draft because the card's text is
+# for someone to read before it goes out, and a patch release is usually folded
+# into an earlier card. The release is already out when this runs, so a failure
+# here warns and says what to do by hand; it does not fail the release.
+SITE_REPO="${CERTMATE_SITE_REPO:-fabriziosalmi/certmate-website}"
+
+# Every step ends in `|| return 1`, and git always runs with -C on the clone.
+# `set -e` would not do: it is ignored inside anything tested by `if`, which is
+# how a first version of this, with the clone failing, went on to `git push` in
+# the application's own checkout (release.sh cds there when sourced).
+site_pr_steps() {  # $1 = version, $2 = an empty directory
+  local version="$1" site="$2/site"
+  gh repo clone "$SITE_REPO" "$site" -- --quiet --depth 1 || return 1
+  "$PY" "$ROOT/scripts/site_release.py" --site "$site" --version "$version" \
+    --notes "$ROOT/$(notes_file "$version")" --released "$(date -u +%F)" || return 1
+  git -C "$site" checkout -q -b "release-v$version" || return 1
+  git -C "$site" add src/data/site.ts src/data/whats-new.ts || return 1
+  git -C "$site" commit -q -m "The site announces $version" || return 1
+  git -C "$site" push -q origin "release-v$version" || return 1
+  gh pr create --repo "$SITE_REPO" --draft --base main --head "release-v$version" \
+    --title "The site announces $version" \
+    --body "Opened by \`scripts/release.sh publish $version\` in the application repository. VERSION is $version, and src/data/whats-new.ts has a card drafted from the release notes: its title is the release's heading and its text the notes' first paragraph. Before marking this ready: rewrite the card for the site, list in beforeUpgrading any change that can break an existing setup, and for a patch release fold it into the card of the release it patches." || return 1
+}
+
+site_pr() {  # $1 = version
+  local version="$1" dir
+  dir="$(mktemp -d)"
+  info "Website: draft pull request on $SITE_REPO"
+  if site_pr_steps "$version" "$dir"; then
+    info "  draft pull request opened: review the card, mark it ready, merge"
+  else
+    echo "WARNING: the website pull request was not opened. By hand, in a checkout of $SITE_REPO:" >&2
+    echo "  $PY $ROOT/scripts/site_release.py --site . --version $version --notes $ROOT/$(notes_file "$version") --released $(date -u +%F)" >&2
+    echo "  then commit src/data/site.ts and src/data/whats-new.ts and open a pull request" >&2
+  fi
+  rm -rf "$dir"
 }
 
 # --- dispatch -----------------------------------------------------------------
-case "${1:-}" in
-  prepare) shift; cmd_prepare "$@";;
-  publish) shift; cmd_publish "$@";;
-  *) die "usage: release.sh {prepare|publish} X.Y.Z [...]";;
-esac
+# Only when executed: `source scripts/release.sh` loads the functions (the tests
+# run them on a scratch repository) and does nothing else.
+if [ "${BASH_SOURCE[0]}" = "$0" ]; then
+  case "${1:-}" in
+    prepare) shift; cmd_prepare "$@";;
+    publish) shift; cmd_publish "$@";;
+    *) die "usage: release.sh {prepare|publish} X.Y.Z [...]";;
+  esac
+fi

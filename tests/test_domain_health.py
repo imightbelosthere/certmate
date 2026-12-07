@@ -17,7 +17,8 @@ from unittest.mock import MagicMock
 import pytest
 
 from modules.core import domain_health as dh
-from modules.core.cert_inventory import CertInventory
+from modules.core.cert_inventory import SCHEMA_VERSION, CertInventory
+from tests.conftest import operator_bearer_token, with_operator_token
 
 pytestmark = [pytest.mark.unit]
 
@@ -775,7 +776,7 @@ def test_an_existing_v4_inventory_gains_the_table_without_losing_rows(tmp_path):
     reopened.record_domain_health('example.com', dh.OK, {})
     assert reopened.get_domain_health('example.com') is not None
     with sqlite3.connect(str(reopened.db_path)) as conn:
-        assert conn.execute('PRAGMA user_version').fetchone()[0] == 5
+        assert conn.execute('PRAGMA user_version').fetchone()[0] == SCHEMA_VERSION
 
 
 # --------------------------------------------------------------------------- #
@@ -1293,7 +1294,10 @@ def real_app(tmp_path, monkeypatch):
     monkeypatch.setattr('modules.factory.__file__', str(root / 'factory.py'))
     monkeypatch.setenv('FLASK_ENV', 'testing')
     monkeypatch.setenv('TESTING', 'true')
-    return create_app()
+    _optok = operator_bearer_token(monkeypatch)
+    _app, _container = create_app()
+    with_operator_token(_app, _optok)
+    return _app, _container
 
 
 def test_the_health_endpoint_lists_what_was_found(real_app):
@@ -1307,7 +1311,8 @@ def test_the_health_endpoint_lists_what_was_found(real_app):
     assert [n['name'] for n in body['names']] == ['bad.example', 'fine.example']
     assert body['summary'] == {'total': 2,
                                'by_status': {'failing': 1, 'warning': 0,
-                                             'unknown': 0, 'ok': 1}}
+                                             'unknown': 0, 'ok': 1},
+                               'tracked': 0}
     assert body['names'][0]['checks']['spf']['detail'] == 'no v=spf1 record'
 
 
@@ -1357,6 +1362,30 @@ def test_the_health_endpoint_filters_by_scope(tmp_path, monkeypatch):
     everything = client.get('/api/inventory/health', headers=admin).get_json()
     assert [n['name'] for n in everything['names']] == ['tenant-a.example',
                                                         'tenant-b.example']
+    # What the next scan checks is counted within the scope too.
+    saved = client.post('/api/inventory/config', headers=admin, json={'domain_health': {
+        'extra_domains': ['tenant-a.example', 'tenant-b.example']}})
+    assert saved.status_code == 200, saved.get_json()
+    assert client.get('/api/inventory/health', headers=scoped).get_json()['summary']['tracked'] == 1
+    assert client.get('/api/inventory/health', headers=admin).get_json()['summary']['tracked'] == 2
+
+
+def test_the_health_answer_counts_the_names_the_next_scan_checks(real_app):
+    """With no row, summary.tracked tells "not checked yet" from "nothing to check".
+
+    UX perception audit, 2026-11-18 (P50 review): with the checks on and
+    nothing to track the page still said the next scan would check the names.
+    """
+    application, _ = real_app
+    client = application.test_client()
+    nothing = client.get('/api/inventory/health').get_json()
+    assert (nothing['names'], nothing['summary']['tracked']) == ([], 0)
+    saved = client.post('/api/inventory/config', json={'domain_health': {
+        'enabled': True, 'extra_domains': ['www.brand.it']}})
+    assert saved.status_code == 200, saved.get_json()
+    pending = client.get('/api/inventory/health').get_json()
+    # The host and the registrable domain behind it: www.brand.it and brand.it.
+    assert (pending['names'], pending['summary']['tracked']) == ([], 2)
 
 
 def test_the_health_endpoint_says_so_when_there_is_no_inventory(real_app):

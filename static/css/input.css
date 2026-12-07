@@ -42,12 +42,16 @@
      hair of negative tracking; text-wrap: balance evens out multi-line
      titles so the last line is never a lonely word. Tag-scoped, so it
      reaches every heading with zero call-site churn. Both properties
-     no-op safely on browsers that don't support them. */
-  h1, h2, h3 {
+     no-op safely on browsers that don't support them.
+     Card titles are h2 and their sections h3 (#1511, P63): they were h3
+     and h4, so the tighter tracking moved from h1-h3 to h1-h2 with them,
+     and a title that stayed an h3 (an empty list's, a wizard step's) keeps its own
+     tracking-[-0.02em]. */
+  h1, h2 {
     letter-spacing: -0.02em;
     text-wrap: balance;
   }
-  h4, h5, h6 {
+  h3, h4, h5, h6 {
     letter-spacing: -0.01em;
     text-wrap: balance;
   }
@@ -69,7 +73,7 @@
     --color-surface:      0  0% 100%;  /* card / panel    (was bg-white)  */
     --color-surface-2:  220 14% 96%;   /* elevated / sunken              */
     --color-foreground: 222 47% 11%;   /* primary text    (~gray-900)     */
-    --color-muted:      220  9% 46%;   /* secondary text  (~gray-500)     */
+    --color-muted:      220  9% 44%;   /* secondary text: 46% (gray-500) measured 4.39:1 on surface-2, under AA's 4.5; 44% is 4.75 there and 5.2 on white */
     --color-label:      217 19% 27%;   /* label / mid body (~gray-700)    */
     --color-border:     220 13% 91%;   /* hairlines       (~gray-200)     */
     --color-input:        0  0% 100%;  /* form field fill (was bg-white)  */
@@ -91,7 +95,7 @@
     --color-surface:    222 24% 13%;   /* surface.card */
     --color-surface-2:  222 20% 17%;   /* surface.elevated */
     --color-foreground:   0  0% 100%;  /* white */
-    --color-muted:      220  9% 65%;   /* ~gray-400 */
+    --color-muted:      220  9% 70%;   /* 65% (gray-400) measured 4.0:1 on input, hover and sunken (gray-700); 70% is 4.7 there, 7.7 on the card */
     --color-label:      216 12% 84%;   /* ~gray-300 */
     --color-border:     222 20% 22%;   /* ~white/5 equivalent */
     --color-input:      217 19% 27%;   /* gray-700 — inputs read lighter than the card */
@@ -121,7 +125,7 @@ html.dark {
 .dark ::selection { background: hsla(214, 80%, 52%, 0.35); }
 
 /* ── Keyboard focus floor for links & bare buttons ───────────────
-   Inputs carry their own focus rings, and .btn uses focus-visible.
+   Form fields have the rule below, and .btn uses focus-visible.
    Inline links, <summary>, and ICON-ONLY chrome buttons (the top-bar
    search / shortcuts / logout, which are bare <button>s, not .btn)
    did not — they fell back to the UA's default outline, inconsistent
@@ -137,6 +141,41 @@ button:not(.btn):focus-visible,
   outline: 2px solid hsl(var(--color-accent));
   outline-offset: 2px;
   border-radius: 3px;
+}
+
+/* ── One focus ring for form fields (#1511, P62) ─────────────────
+   Most fields carried `focus:outline-none focus:ring-primary` with no
+   ring width, which draws no ring without the forms plugin: on focus
+   only their 1 px border turned blue, about 2:1 in the dark theme. A
+   few had `focus:ring-2` in the brand blue, under 3:1 on a dark card.
+   Every text-like input, select and textarea now shows the same 2 px
+   ring in the accent colour, which flips with the theme, and a
+   transparent outline in place of the browser's. The ring's
+   specificity (0,3,1) is above a `focus:ring-*` utility's (0,2,0), so
+   it replaces a field's own ring rather than adding a second one.
+   A field marked `focus:ring-0` draws no ring itself: it is a bare
+   input in a box marked `.field-box` that looks like the field (the
+   SAN chip editor), and the ring goes on that box. A `focus:ring-0`
+   field outside a `.field-box` shows only the transparent outline
+   (tests/test_ui_every_settings_field_shows_a_2px_focus_ring.py
+   fails on one). Checkboxes, radios, switches and
+   buttons keep their own styles. */
+:is(input:not([type="checkbox"], [type="radio"], [type="range"], [type="file"], [type="color"],
+               [type="hidden"], [type="button"], [type="submit"], [type="reset"], [type="image"]),
+    select, textarea):focus-visible {
+  outline: 2px solid transparent;
+  outline-offset: 2px;
+}
+:is(input:not([type="checkbox"], [type="radio"], [type="range"], [type="file"], [type="color"],
+               [type="hidden"], [type="button"], [type="submit"], [type="reset"], [type="image"]),
+    select, textarea):not(.focus\:ring-0):focus-visible {
+  box-shadow: 0 0 0 2px hsl(var(--color-accent)), var(--tw-shadow, 0 0 #0000);
+}
+/* Its own rule: a browser without :has() drops only this one. */
+.field-box:has(> :is(input:not([type="checkbox"], [type="radio"], [type="range"], [type="file"], [type="color"],
+                     [type="hidden"], [type="button"], [type="submit"], [type="reset"], [type="image"]),
+           select, textarea).focus\:ring-0:focus-visible) {
+  box-shadow: 0 0 0 2px hsl(var(--color-accent)), var(--tw-shadow, 0 0 #0000);
 }
 
 /* ── Horizontal scroll affordance ────────────────────────────────
@@ -179,6 +218,24 @@ button:not(.btn):focus-visible,
   padding-bottom: env(safe-area-inset-bottom, 0px);
 }
 
+/* ── Settings save bar ───────────────────────────────────────── */
+/* Sticky on the form's own child, so it sticks for the whole form; below md
+   it sits on top of the fixed bottom nav. The 57px is #bottomTabBar's height
+   (templates/base.html): its h-14 row (56px) plus its 1px top border, with
+   the safe-area padding added on top. A change to that nav needs this value
+   to follow; test_ui_settings_save_says_why_it_did_not_save checks that the
+   stuck bar ends where the nav starts at 360 wide. */
+.settings-save-bar {
+  position: sticky;
+  z-index: 10;
+  bottom: calc(57px + env(safe-area-inset-bottom, 0px));
+}
+@media (min-width: 768px) {
+  .settings-save-bar {
+    bottom: 0;
+  }
+}
+
 /* ── Page entry animation ────────────────────────────────────── */
 @keyframes pageEnter {
   from { opacity: 0; transform: translateY(6px); }
@@ -216,12 +273,24 @@ button:not(.btn):focus-visible,
      ─────────────────────────────────────────────────────────── */
 
   /* Buttons ─────────────────────────────────────────────────── */
-  /* `.btn` carries shape / sizing / focus; pair with a variant
-     for color. Default size matches the px-4 py-2 used in the
-     bulk of the existing forms (Add Account, Save Settings). */
+  /* One button (#1511, P42): every filled button in the app is `.btn` with a
+     colour variant, 36 px tall with 14 px text and 6 px corners. They were
+     28 to 50 px, in three blues, an indigo, a green and an amber, so the
+     button that commits looked different on every screen.
+       .btn-primary    the brand blue: the action a section is for
+       .btn-danger     red: deletes or revokes
+       .btn-warning    amber: risky but not a deletion, and nothing else
+                       (Migrate Certificates copies every certificate into
+                       another backend, over what is there)
+       .btn-secondary  outlined: every other action
+     `.btn-sm` (28 px, 12 px text) is only for a dense toolbar, a strip of
+     compact controls: the inventory header, the crypto report's export
+     strip, the action row of a DNS or CA account. A min-height, not a
+     height: a label that wraps on a phone makes the button taller rather
+     than spilling out of it. */
   .btn {
     @apply inline-flex items-center justify-center
-           px-4 py-2 text-sm font-medium rounded-md
+           min-h-9 px-4 py-1.5 text-sm font-medium rounded-md
            border border-transparent
            focus:outline-none focus-visible:ring-2 focus-visible:ring-offset-2
            transition-colors duration-150
@@ -232,20 +301,10 @@ button:not(.btn):focus-visible,
            focus:ring-primary focus:ring-offset-white
            dark:focus:ring-offset-gray-800;
   }
-  /* Page-level call-to-action — the gradient pill used for the single most
-     important action on a page (Create New Certificate on the dashboard,
-     Create Unified Backup on the backup tab). Self-contained: use bare, not
-     paired with .btn. One per view so the primary action reads the same
-     everywhere. */
-  .btn-cta {
-    @apply inline-flex items-center justify-center
-           px-5 py-2.5 text-sm font-medium rounded-lg shadow-sm
-           border border-transparent text-white
-           bg-gradient-to-r from-primary to-secondary
-           hover:from-secondary hover:to-primary
-           focus:outline-none focus-visible:ring-2 focus-visible:ring-offset-2 focus-visible:ring-primary
-           transition-all duration-200
-           disabled:opacity-50 disabled:cursor-not-allowed;
+  .btn-warning {
+    @apply bg-yellow-700 text-white hover:bg-yellow-800
+           focus:ring-yellow-500 focus:ring-offset-white
+           dark:focus:ring-offset-gray-800;
   }
   .btn-secondary {
     @apply bg-input
@@ -268,9 +327,8 @@ button:not(.btn):focus-visible,
            border-transparent
            focus:ring-border-strong;
   }
-  /* Size overrides — combine with .btn and a variant: */
-  .btn-sm { @apply px-3 py-1.5 text-xs; }
-  .btn-lg { @apply px-6 py-3 text-base; }
+  /* The dense-toolbar size, combined with .btn and a variant: */
+  .btn-sm { @apply min-h-7 px-3 py-1 text-xs; }
 
   /* Card ────────────────────────────────────────────────────── */
   /* Canonical surface for grouped content: same shadow / radius
@@ -440,6 +498,12 @@ button[class*="bg-red-6"]:active {
     @apply inline-flex items-center justify-center w-10 h-10 rounded-lg border border-border bg-input text-muted hover:text-foreground hover:bg-hover hover:border-border-strong transition;
   }
 
+  /* The same chrome with its word beside the icon: what a touch browser, which
+     never shows a title, can read. Used for the certificate actions. */
+  .cm-text-btn {
+    @apply inline-flex items-center justify-center gap-1.5 h-10 px-3 rounded-lg border border-border bg-input text-sm font-medium text-muted whitespace-nowrap hover:text-foreground hover:bg-hover hover:border-border-strong transition disabled:opacity-60 disabled:cursor-not-allowed disabled:hover:bg-input disabled:hover:text-muted;
+  }
+
   /* ── Filter chip ────────────────────────────────────────────── */
   /* Base chrome for the status/usage filter chips (active colours are applied
      per-chip via aria-pressed: utilities). Matches the server status chips. */
@@ -565,5 +629,35 @@ button[class*="bg-red-6"]:active {
     animation-iteration-count: 1 !important;
     transition-duration: 0.01ms !important;
     scroll-behavior: auto !important;
+  }
+}
+
+/* ── DNS provider cards: one glyph box in every state ────────── */
+/* provider-icons.js swaps each card's FontAwesome glyph (an inline <i>, a    */
+/* 28 px line of text-lg) for a 24 px brand logo or monogram once the page    */
+/* has loaded, and a font glyph's line box also depends on when its font      */
+/* arrives. The card changed height either way and the rows under it moved   */
+/* 7 px. Whatever sits first in the card is now the same 24 px block.         */
+#dns-provider-section label > div > .text-center > :first-child {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 1.5rem;
+  height: 1.5rem;
+  margin: 0 auto 0.25rem;
+}
+
+/* ── Brand blue as text, in dark mode ─────────────────────────── */
+/* `primary` is one fixed blue (tailwind.config.js) for buttons and text alike.  */
+/* As text on the dark surfaces it measured 2.5 to 2.7:1, under AA's 4.5: links  */
+/* on the help page, the active settings menu item, the pressed status chips.    */
+/* Here it reads as the accent, blue-400 in dark (4.5:1 and more on every dark   */
+/* surface). In the utilities layer, so a hover variant written on the element   */
+/* (hover:text-white on a filled hover) still comes after it and wins.          */
+@layer utilities {
+  .dark .text-primary,
+  .dark .hover\:text-primary:hover,
+  .dark .aria-pressed\:text-primary[aria-pressed="true"] {
+    color: hsl(var(--color-accent));
   }
 }

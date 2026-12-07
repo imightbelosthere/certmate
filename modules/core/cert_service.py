@@ -15,6 +15,7 @@ pass the resolved auth context (``user`` dict + ``ip_address``) so a scope
 denial can be audited here and raised as :class:`DomainOutOfScope`, which the
 adapters map to HTTP 403.
 """
+import ipaddress
 import logging
 import threading
 import time
@@ -28,13 +29,16 @@ from .ca_manager import resolve_ca_account
 from .cert_labels import normalize_notes, normalize_tags
 from .constants import PROBE_PROTOCOLS
 from .csr_issuance import CSRError, csr_domains, read_csr
-from .cert_import import (INVALID_IMPORT_BUNDLE, CertificateImportError, validate_external_identity,
-                          validate_import_bundle, validate_import_renewability)
-from .utils import utc_now_iso, validate_domain, validate_key_options
+from .cert_import import (INVALID_IMPORT_BUNDLE, CertificateImportError, external_filing_name,
+                          validate_external_identity, validate_import_bundle,
+                          validate_import_renewability)
+from .utils import (cert_name_for_ip, ip_for_cert_name, is_ip_identifier, utc_now_iso,
+                    validate_certificate_name, validate_domain, validate_ip_identifier,
+                    validate_key_options)
 from .domain_paths import certificate_dir
 from .domain_entries import entry_domain, entry_external, normalize_entry
 from .certificates import (DNS_ALIAS_SUPPORTED_PROVIDERS, CertificateNamesUnknown, ExternalCertificate,
-                           ReplacementRefused)
+                           ReplacementRefused, ip_certificate_refusal)
 from .inventory_sources import collect_domain_sources
 
 logger = logging.getLogger(__name__)
@@ -125,6 +129,50 @@ class DomainOutOfScope(PermissionError):
     def __init__(self, domain):
         self.domain = domain
         super().__init__(f'API key not authorized for domain {domain}')
+
+
+def _name_apart(name, domain, ip_identifier):
+    """The name a create request gives its certificate apart from its domain
+    (#1149), normalised, or None when it gives none or gives the domain itself.
+
+    A name has the shape of a DNS name, the shape every route, the settings
+    and a backup already take, so it is never an IP certificate's
+    ``ip-<dashed>``, which has no dot. It is never a wildcard, and an IP
+    certificate takes none: it is named by its address. Raises ValueError.
+    """
+    if name is None or (isinstance(name, str) and not name.strip()):
+        return None
+    if not isinstance(name, str):
+        raise ValueError('Invalid name: a name is a string')
+    ok, normalized = validate_domain(name.strip())
+    if not ok:
+        raise ValueError(f'Invalid name: {normalized}')
+    if normalized == domain:
+        return None
+    if ip_identifier:
+        raise ValueError('An IP certificate is named by its address and takes no name')
+    if normalized.startswith('*.'):
+        raise ValueError(f'Invalid name: {normalized} names a wildcard; only the wildcard '
+                         f'certificate it is for may take it')
+    return normalized
+
+
+def _as_issued(san_domains):
+    """*san_domains* with each entry that is issued as another name replaced by
+    that name.
+
+    Issuance uses what `validate_domain` returns, and for a URL that is its
+    host. An entry that differs from its name only in case, spaces or a final
+    dot is kept as it was written, since every check reads it as that name and
+    an answer quotes it back; one `validate_domain` refuses is kept too, for
+    issuance to refuse with its own message. The scope check matches bare names
+    only, so meanwhile neither can be in a scope its name is not in.
+    """
+    names = []
+    for san in san_domains:
+        ok, name = validate_domain(san) if isinstance(san, str) else (False, None)
+        names.append(name if ok and _name_key(san) != name else san)
+    return names
 
 
 class CertificateService:
@@ -237,7 +285,8 @@ class CertificateService:
                account_id=None, ca_provider=None, ca_account_id=None, challenge_type=None,
                domain_alias=None, alias_dns_provider=None, key_type=None,
                key_size=None, elliptic_curve=None, user=None, ip_address=None,
-               audit_ctx=None, csr_pem=None, acme_profile=None, event_details=None):
+               audit_ctx=None, csr_pem=None, acme_profile=None, event_details=None,
+               name=None):
         """Validate, scope-check, resolve defaults, issue, and persist a new
         certificate; returns the ``CertificateManager.create_certificate``
         result dict. Raises ``ValueError`` (bad input / missing config),
@@ -267,7 +316,7 @@ class CertificateService:
             alias_dns_provider=alias_dns_provider,
             key_type=key_type, key_size=key_size, elliptic_curve=elliptic_curve,
             user=user, ip_address=ip_address, audit_ctx=audit_ctx,
-            csr_pem=csr_pem, acme_profile=acme_profile,
+            csr_pem=csr_pem, acme_profile=acme_profile, name=name,
         )
         if event_details:
             prepared['_event_details'] = dict(event_details)
@@ -278,11 +327,16 @@ class CertificateService:
                         domain_alias=None, alias_dns_provider=None,
                         key_type=None, key_size=None,
                         elliptic_curve=None, user=None, ip_address=None,
-                        audit_ctx=None, csr_pem=None, acme_profile=None):
+                        audit_ctx=None, csr_pem=None, acme_profile=None, name=None):
         """Validate, authorize and resolve a create request WITHOUT side
         effects, returning the resolved kwargs for :meth:`issue_create`. Raises
         ``ValueError`` / :class:`DomainOutOfScope`. Cheap (no certbot, no disk
         write) so it is safe to run inline before deferring issuance.
+
+        *name*, when given and not the domain, is what the certificate is named
+        apart from its domain (#1149): every later request takes it, and the
+        domain is recorded as the certificate's host. Scope is judged on the
+        domain, the SANs and the name.
         """
         domain = (domain or '').strip()
         san_domains = san_domains or []
@@ -301,10 +355,25 @@ class CertificateService:
         # cert_dir. Rebinding to the normalised name means everything
         # downstream — the cert dir, the certbot --cert-name, _seed_acme_account
         # — sees a bare hostname that can never contain '/' or '..'.
-        ok, normalized = validate_domain(domain)
-        if not ok:
-            raise ValueError(f'Invalid domain: {normalized}')
-        domain = normalized
+        #
+        # An IP address (#1130) is named once here for what it becomes: the
+        # derived ip-<dashed> name, which is what the scope check, the settings
+        # entry, the audit record, the event and an asynchronous job carry, and
+        # what every later request names the certificate by. Issuance reads the
+        # address back off that name.
+        ip_identifier = None
+        if is_ip_identifier(domain):
+            ok, result = validate_ip_identifier(domain)
+            if not ok:
+                raise ValueError(f'Invalid IP address: {result}')
+            ip_identifier = result
+            domain = cert_name_for_ip(result)
+        else:
+            ok, normalized = validate_domain(domain)
+            if not ok:
+                raise ValueError(f'Invalid domain: {normalized}')
+            domain = normalized
+        named = _name_apart(name, domain, ip_identifier)
         if domain_alias:
             ok, normalized_alias = validate_domain(domain_alias)
             if not ok:
@@ -332,6 +401,10 @@ class CertificateService:
                 f'Too many san_domains: {len(san_domains)}. A certificate can '
                 f'carry at most {MAX_SAN_DOMAINS} names, including the primary '
                 f'domain.')
+        # From here on a SAN is the name it will be issued as, for the same
+        # reason the primary is: the scope check, the guard on external names
+        # and the issuance must not read one entry as two different names.
+        san_domains = _as_issued(san_domains)
 
         # A CSR is signed over its own subject and SANs, and carries its own
         # public key. A request that also names SANs or a key shape is asking
@@ -350,6 +423,11 @@ class CertificateService:
         # allowed_domains — a partial create would leak one tenant's domain
         # into another tenant's certificate.
         self._enforce_scope(domain, 'create', user, ip_address)
+        # And the name (#1149): every later request on the certificate is
+        # addressed by it and judged on it, and deploy hooks set for a domain
+        # answer to it, so a key may not take a name outside its scope.
+        if named:
+            self._enforce_scope(named, 'create', user, ip_address)
         for san in san_domains:
             san_clean = san.strip() if isinstance(san, str) else ''
             if san_clean:
@@ -357,7 +435,7 @@ class CertificateService:
         # A create over an external certificate is refused as that, here so an
         # async request does not answer 202 first. The manager refuses it again
         # under the lock.
-        self._certs.refuse_external(domain)
+        self._certs.refuse_external(named or domain)
         self._refuse_external_names(csr_names or [domain, *san_domains])
 
         # Key-option validation runs after the scope checks so its
@@ -372,6 +450,13 @@ class CertificateService:
         settings = self._settings.load_settings()
         if not ca_provider:
             ca_provider = settings.get('default_ca', 'letsencrypt')
+        if ip_identifier:
+            # Refused here as well as at issuance, so an asynchronous create
+            # answers 400 rather than 202 and a job that fails.
+            challenge_type, acme_profile = _ip_request_shape(
+                ca_provider=ca_provider, challenge_type=challenge_type,
+                san_domains=san_domains, domain_alias=domain_alias,
+                alias_dns_provider=alias_dns_provider, acme_profile=acme_profile)
         email = self.resolve_ca_email(settings, ca_provider, ca_account_id)
         if not challenge_type:
             challenge_type = settings.get('challenge_type', 'dns-01')
@@ -386,7 +471,11 @@ class CertificateService:
                 raise ValueError('No DNS provider specified')
 
         return {
-            'domain': domain,
+            # The certificate's name, which every later request takes: its
+            # domain, unless it is named apart from it, and then the domain is
+            # its host (#1149).
+            'domain': named or domain,
+            'host': domain if named else None,
             'email': email,
             'dns_provider': dns_provider,
             'account_id': account_id,
@@ -445,6 +534,7 @@ class CertificateService:
                 elliptic_curve=prepared['elliptic_curve'],
                 csr_pem=prepared.get('csr_pem'),
                 acme_profile=prepared.get('acme_profile'),
+                host=prepared.get('host'),
             )
 
             # Append the new domain under the settings manager's lock so two
@@ -613,12 +703,14 @@ class CertificateService:
             raise
         except (ValueError, x509.DuplicateExtension, UnsupportedAlgorithm):
             raise CertificateImportError(INVALID_IMPORT_BUNDLE) from None
-        normalized = _primary_name(bundle['names'], domain)
+        normalized, primary = _external_primary_name(bundle['names'], domain)
         self._enforce_scope(normalized, 'import', user, ip_address)
         for name in bundle['names']:
             if name != normalized:
                 self._enforce_scope(name, 'import_san', user, ip_address)
-        san_domains = [n for n in bundle['names'] if n != normalized]
+        # The primary is the host: for an IPv4 certificate filed as
+        # ip-a-b-c-d, the address, which certificate_host reads off the name.
+        san_domains = [n for n in bundle['names'] if n != primary]
         metadata = _external_metadata(normalized, san_domains)
         metadata.update(bundle['key_options'], created_at=bundle['created_at'],
                         imported_at=utc_now_iso())
@@ -1147,7 +1239,8 @@ class CertificateService:
                         domain_alias=None, alias_dns_provider=None,
                         key_type=None, key_size=None,
                         elliptic_curve=None, user=None, ip_address=None,
-                        audit_ctx=None, csr_pem=None, acme_profile=None):
+                        audit_ctx=None, csr_pem=None, acme_profile=None,
+                        ca_account_id=None):
         """Validate and resolve an edit-and-reissue request (#267) without
         side effects, returning kwargs for :meth:`issue_reissue`.
 
@@ -1158,7 +1251,10 @@ class CertificateService:
         ``[]`` drops every SAN. Key options are intentionally NOT inherited:
         metadata does not record the key shape, and omitting the flags makes
         certbot keep the lineage's existing key (an explicit option here is
-        a deliberate re-key).
+        a deliberate re-key). ``ca_account_id=None`` keeps the recorded CA
+        account while the CA stays the same (another CA starts from its
+        default account), ``''`` is the CA's default account, and an id is
+        that account (#1465).
 
         Raises ``FileNotFoundError`` when no certificate exists for *domain*
         (a reissue edits something; creation is the create endpoint's job),
@@ -1168,8 +1264,9 @@ class CertificateService:
         # Same rebind-to-normalised as prepare_create: use the bare hostname
         # validate_domain returns, not the raw string, so a URL form cannot
         # drive `cert_dir / domain` here either. The reissue path builds the
-        # same paths as create and must hold the same invariant.
-        ok, normalized = validate_domain(domain)
+        # same paths as create and must hold the same invariant. The name of an
+        # IP certificate (ip-<dashed>, #1130) is a name too.
+        ok, normalized = validate_certificate_name(domain)
         if not ok:
             raise ValueError(f'Invalid domain: {normalized}')
         domain = normalized
@@ -1203,6 +1300,9 @@ class CertificateService:
             san_domains = metadata.get('san_domains') or []
         if not isinstance(san_domains, list):
             raise ValueError('Invalid san_domains format')
+        # The name it will be issued as, as in prepare_create. Inherited names
+        # too: a record restored or edited by hand may hold any entry.
+        san_domains = _as_issued(san_domains)
         if dns_provider is None:
             dns_provider = metadata.get('dns_provider')
         if account_id is None:
@@ -1263,8 +1363,25 @@ class CertificateService:
         settings = self._settings.load_settings()
         if not ca_provider:
             ca_provider = settings.get('default_ca', 'letsencrypt')
-        ca_account_id = metadata.get('ca_account_id') if ca_provider == metadata.get('ca_provider') else None
+        if ip_for_cert_name(domain):
+            challenge_type, acme_profile = _ip_request_shape(
+                ca_provider=ca_provider, challenge_type=challenge_type,
+                san_domains=san_domains, domain_alias=domain_alias,
+                alias_dns_provider=alias_dns_provider, acme_profile=acme_profile)
+        ca_account_was_named = ca_account_id is not None
+        if not ca_account_was_named:
+            ca_account_id = metadata.get('ca_account_id') if ca_provider == metadata.get('ca_provider') else None
+        elif not isinstance(ca_account_id, str):
+            raise ValueError('ca_account_id must be a string')
+        else:
+            # Named by the caller (#1465): '' is the CA's default account.
+            ca_account_id = ca_account_id.strip() or None
         email = self.resolve_ca_email(settings, ca_provider, ca_account_id)
+        if ca_account_was_named and ca_account_id:
+            _, used_ca_account = resolve_ca_account(self._certs.ca_manager, ca_provider, ca_account_id,
+                                                    settings=settings)
+            if used_ca_account != ca_account_id:
+                raise ValueError('Selected CA account is not configured')
         if not challenge_type:
             challenge_type = settings.get('challenge_type', 'dns-01')
         if challenge_type == 'prevalidated':
@@ -1409,10 +1526,15 @@ class CertificateService:
             # publishing `certificate_failed` for either would page someone
             # for a queue. Only what the CA or the configuration refused,
             # and what broke inside CertMate, is an event.
-            from .certificates import DomainOperationInProgress, ReissueRequired
+            from .certificates import DomainOperationInProgress, ExternalCertificate, ReissueRequired
             if not isinstance(e, (DomainOperationInProgress, FileNotFoundError)):
                 self._publish('certificate_failed',
                               {'domain': domain, 'error': str(e)})
+            # Kept on the certificate, so the dashboard still says it after a
+            # reload (P37). An external certificate was refused, not renewed.
+            if not isinstance(e, (DomainOperationInProgress, FileNotFoundError,
+                                  ExternalCertificate)):
+                self._certs.record_renewal_failure(domain, e)
             # The metric follows the sweep's rule: a certificate that needs a
             # reissue did not fail to renew, renewal was never the remedy.
             if not isinstance(e, (DomainOperationInProgress, FileNotFoundError,
@@ -1425,6 +1547,7 @@ class CertificateService:
         # replaced, so deploy hooks must not fire. Default True keeps the
         # behaviour for older manager results without the flag.
         if bool(result.get('renewed', True)):
+            self._certs.forget_renewal_failure(domain)
             self._publish('certificate_renewed', {'domain': domain})
             self._record_renewal(domain, True, started)
         # The renew answer has always carried `duration`, and create's has a value for it; only
@@ -1451,6 +1574,18 @@ class CertificateService:
             domain, metadata, success, time.monotonic() - started, error=error)
 
 
+def _ip_request_shape(**request):
+    """The challenge and profile an IP-address certificate is issued with.
+
+    Raises ``ValueError`` with the reason when the request cannot be issued
+    (``ip_certificate_refusal``, the rule issuance applies as well, #1130).
+    """
+    refusal = ip_certificate_refusal(**request)
+    if refusal:
+        raise ValueError(refusal)
+    return 'http-01', 'shortlived'
+
+
 def _primary_name(names, requested):
     """The import's primary name: the one requested, normalised, which must be
     one of the certificate's DNS names; the first of them when none is asked for."""
@@ -1464,9 +1599,46 @@ def _primary_name(names, requested):
     return normalized
 
 
+def _external_primary_name(names, requested):
+    """An external import's primary: ``(the name it is filed under, the
+    certificate's name it stands for)``.
+
+    The one requested, which must be one of the certificate's names, or by
+    default its first DNS name it can be filed under, and its first IPv4
+    address only when it has none (`external_filing_name`): a single
+    label or an IPv6 address is never the primary (#1538). An IPv4 address may
+    be asked for as the address or as its ``ip-a-b-c-d`` name.
+    """
+    if requested is None or requested == '':
+        # A DNS name first, wherever it stands: a certificate is looked for by
+        # its host name, and the dashboard never asks for a primary, so an
+        # address listed before the name must not become the directory.
+        filable = [name for name in names if external_filing_name(name)]
+        primary = next((name for name in filable if not is_ip_identifier(name)), filable[0])
+        return external_filing_name(primary), primary
+    if not isinstance(requested, str):
+        raise ValueError('Domain is required')
+    wanted = _name_key(requested)
+    primary = next((name for name in names if _name_key(name) == wanted), None)
+    if primary is None:
+        raise ValueError('Primary domain must be one of the certificate names')
+    filed = external_filing_name(primary)
+    if filed is None:
+        raise ValueError('The primary name must be one CertMate can file the certificate under: '
+                         'a DNS name with a domain, or an IPv4 address')
+    return filed, primary
+
+
 def _name_key(name):
-    """A DNS name as compared for a collision: no case, no trailing dot."""
-    return name.strip().rstrip('.').casefold()
+    """A name as compared for a collision: no case, no trailing dot, and an
+    address in one spelling. An IP certificate's ``ip-a-b-c-d`` name is its
+    address (#1538), so an address another certificate names is taken by it
+    whether it is recorded as the name or as the address."""
+    text = name.strip().rstrip('.')
+    try:
+        return str(ipaddress.ip_address(ip_for_cert_name(text) or text))
+    except ValueError:
+        return text.casefold()
 
 
 def _external_metadata(domain, san_domains):

@@ -13,8 +13,28 @@ certmate cert ls
 certmate cert info app.example.com
 certmate cert renew app.example.com --force
 certmate cert create app.example.com --dns cloudflare --dry-run
+certmate cert create app.example.com --name internal.example.com --dns cloudflare
 certmate audit verify
 ```
+
+`--name` names a second certificate for a domain apart from it: the certificate
+is issued for `app.example.com`, and every later command takes
+`internal.example.com`. The server must be on API contract 2.61 or later; an
+older one would ignore the name, so the CLI asks first and refuses, and
+`--dry-run` says whether the server takes it.
+
+`cert reissue` reissues a certificate in place, with `--san` for a new SAN list
+and `--ca-account` for the CA account to reissue under:
+
+```bash
+certmate cert reissue app.example.com --ca-account acct-2   # that account
+certmate cert reissue app.example.com --ca-account ''       # the CA's default account
+certmate cert reissue app.example.com --san www.example.com # account kept
+```
+
+Without `--ca-account` the certificate keeps the account it was issued under.
+The server must be on API contract 2.76 or later; an older one would ignore the
+account and keep the recorded one, so the CLI asks first and refuses.
 
 ## Pulling certificates onto a host
 

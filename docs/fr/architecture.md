@@ -1,6 +1,6 @@
 # Architecture de CertMate
 
-<!-- CERTMATE-TRANSLATED-FROM 16b7294196819288 -->
+<!-- CERTMATE-TRANSLATED-FROM 017ac1230cadbab9 -->
 
 Ce document couvre l'architecture complète de CertMate — à la fois le système de certificats serveur principal et le sous-système de certificats clients.
 
@@ -152,7 +152,7 @@ CertMateApp (main application)
      --email {email}
      --{dns_plugin} --{dns_plugin}-credentials {cred_file}
      --{dns_plugin}-propagation-seconds {timeout}
-     --eab-kid/--eab-hmac-key (if required)
+     -c {eab_config_file} (if EAB is required: a 0600 file, never on the command line)
      -d {domain}
 7. Create temporary DNS credentials file (600 permissions)
 8. Execute certbot (30-minute timeout)
@@ -812,7 +812,7 @@ Chaque certificat a un fichier `metadata.json` contenant :
 
 ### Renouvellement automatique
 
-- **Planifié** : Tous les jours, les certificats serveur entre 01:00 et 03:00 (02:00 avec un décalage aléatoire d'une heure dans un sens ou dans l'autre), les certificats clients entre 02:00 et 04:00
+- **Planifié** : Tous les jours, en UTC : les certificats serveur entre 02:00 et 03:00 (02:00 avec jusqu'à une heure de retard aléatoire), les certificats clients entre 03:00 et 04:00
 - **Quand** : 30 jours avant l'expiration par défaut (`renewal_threshold_days`), lorsqu'il reste un tiers de sa durée de vie pour un certificat qui vit moins de 60 jours (la moitié en dessous de 10 jours), ou là où la fenêtre de renouvellement de la CA (ARI) le place ; voir [le guide](./guide.md#quand-un-certificat-est-renouvelé)
 - **Tolérant aux erreurs** : Continue en cas d'erreur, journalise pour examen
 

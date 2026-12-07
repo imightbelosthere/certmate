@@ -1,12 +1,12 @@
 <!-- TAB: Deploy Hooks -->
-        <div x-show="tab === 'deploy'" x-cloak id="settings-panel-deploy" role="tabpanel" aria-labelledby="settings-tab-deploy" tabindex="0"
-             class="bg-surface border-border rounded-lg shadow-sm border p-6 mt-6"
+        <div x-show="tab === 'deploy'" x-cloak id="settings-panel-deploy" data-unsaved-scope="deploy" role="tabpanel" aria-labelledby="settings-tab-deploy" tabindex="0"
+             class="bg-surface border-border rounded-lg shadow-sm border p-6"
              x-data="deployManager()" x-init="loadConfig()">
 
-            <h3 class="text-lg font-semibold text-foreground flex items-center mb-6">
-                <i class="fas fa-rocket mr-2 text-primary"></i>
+            <h2 class="text-lg font-semibold text-foreground flex items-center mb-6">
+                <i aria-hidden="true" class="fas fa-rocket mr-2 text-primary"></i>
                 Deploy Hooks
-            </h3>
+            </h2>
 
             <!-- Master toggle -->
             <div class="flex items-center justify-between p-4 bg-gray-50 dark:bg-gray-700/30 rounded-lg mb-6">
@@ -14,8 +14,8 @@
                     <p class="font-medium text-foreground">Enable Deploy Hooks</p>
                     <p class="text-sm text-muted">Run shell commands, and deliver to deploy targets, after certificate issuance or renewal</p>
                 </div>
-                <label class="relative inline-flex items-center cursor-pointer">
-                    <input type="checkbox" x-model="config.enabled" class="sr-only peer" title="Enable deploy hooks">
+                <label class="relative inline-flex items-center cursor-pointer" @click.capture="held($event)">
+                    <input type="checkbox" x-model="config.enabled" class="sr-only peer" title="Enable deploy hooks" aria-label="Enable deploy hooks">
                     <div class="w-11 h-6 bg-gray-200 peer-focus:outline-none peer-focus:ring-4 peer-focus:ring-blue-300 dark:peer-focus:ring-blue-800 rounded-full peer dark:bg-gray-600 peer-checked:after:translate-x-full peer-checked:after:border-white after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-white after:border-gray-300 after:border after:rounded-full after:h-5 after:w-5 after:transition-all dark:after:border-gray-500 peer-checked:bg-primary"></div>
                 </label>
             </div>
@@ -23,13 +23,13 @@
             <div x-show="config.enabled" class="space-y-6">
                 <!-- Security banner -->
                 <div class="p-3 bg-warning-surface border border-warning-line rounded-lg text-sm">
-                    <i class="fas fa-shield-alt text-amber-500 mr-1"></i>
+                    <i aria-hidden="true" class="fas fa-shield-alt text-amber-500 mr-1"></i>
                     <span class="text-warning-strong">Commands run as the CertMate process user. Only admins can manage hooks.</span>
                 </div>
 
                 <!-- Environment variables reference -->
                 <div class="p-3 bg-info-surface border border-info-line rounded-lg text-sm">
-                    <p class="font-medium text-info-strong mb-1"><i class="fas fa-info-circle mr-1"></i>Available Environment Variables</p>
+                    <p class="font-medium text-info-strong mb-1"><i aria-hidden="true" class="fas fa-info-circle mr-1"></i>Available Environment Variables</p>
                     <code class="text-xs text-info-fg">CERTMATE_DOMAIN</code>,
                     <code class="text-xs text-info-fg">CERTMATE_CERT_PATH</code>,
                     <code class="text-xs text-info-fg">CERTMATE_KEY_PATH</code>,
@@ -42,7 +42,7 @@
 
                 <!-- Blocked-patterns reference (issue #102) -->
                 <div class="p-3 bg-warning-surface border border-warning-line rounded-lg text-sm">
-                    <p class="font-medium text-warning-strong mb-1"><i class="fas fa-exclamation-triangle mr-1"></i>Blocked Shell Patterns</p>
+                    <p class="font-medium text-warning-strong mb-1"><i aria-hidden="true" class="fas fa-exclamation-triangle mr-1"></i>Blocked Shell Patterns</p>
                     <p class="text-xs text-warning-fg">
                         For safety, the command field rejects command substitution, chained commands, and redirects to absolute paths:
                         <code class="text-xs">&amp;&amp;</code>,
@@ -56,20 +56,20 @@
                         <code class="text-xs">eval</code>,
                         <code class="text-xs">source</code>.
                         A simple pipe (<code class="text-xs">|</code>) and a redirect to a relative path are allowed. The command runs <strong>inside the CertMate container</strong>, which carries <code class="text-xs">sh</code>, <code class="text-xs">bash</code>, <code class="text-xs">curl</code> and <code class="text-xs">openssl</code> — not <code class="text-xs">ssh</code>, <code class="text-xs">scp</code> or <code class="text-xs">systemctl</code>.
-                        References to CertMate's own secrets (<code class="text-xs">.env</code>, <code class="text-xs">settings.json</code>, the API bearer token, client secrets, vault tokens) are also blocked; certificate and key files are not, because installing them is what a hook is for.
+                        References to CertMate's own secrets (<code class="text-xs">.env</code>, <code class="text-xs">settings.json</code>, the API Bearer Token, client secrets, vault tokens) are also blocked; certificate and key files are not, because installing them is what a hook is for.
                         If you need any of those, put the logic in a script file inside the container and call the script path directly (e.g. <code class="text-xs">/opt/scripts/deploy.sh</code>).
                     </p>
                 </div>
 
                 <!-- Global Hooks -->
-                <div class="border border-border rounded-lg overflow-hidden">
+                <div class="border border-border rounded-lg overflow-hidden" @click.capture="held($event)" :aria-busy="saving ? 'true' : 'false'">
                     <button type="button" @click="showGlobal = !showGlobal"
                             class="w-full flex items-center justify-between px-4 py-3 bg-gray-50 dark:bg-gray-700/30 hover:bg-gray-100 dark:hover:bg-gray-700/50 transition text-left">
                         <span class="font-medium text-foreground text-sm">
-                            <i class="fas fa-globe mr-2 text-blue-500"></i>Global Hooks
-                            <span class="text-gray-400 font-normal ml-1" x-text="'(' + config.global_hooks.length + ')'"></span>
+                            <i aria-hidden="true" class="fas fa-globe mr-2 text-blue-500"></i>Global Hooks
+                            <span class="text-muted font-normal ml-1" x-text="'(' + config.global_hooks.length + ')'"></span>
                         </span>
-                        <i class="fas text-gray-400" :class="showGlobal ? 'fa-chevron-up' : 'fa-chevron-down'"></i>
+                        <i aria-hidden="true" class="fas text-gray-400" :class="showGlobal ? 'fa-chevron-up' : 'fa-chevron-down'"></i>
                     </button>
                     <div x-show="showGlobal" x-cloak class="p-4 space-y-3">
                         <p class="text-xs text-muted mb-2">These hooks run for every domain after certificate issuance or renewal.</p>
@@ -78,27 +78,29 @@
                                 <div class="flex items-center justify-between mb-3">
                                     <div class="flex items-center gap-3 flex-1">
                                         <label class="relative inline-flex items-center cursor-pointer">
-                                            <input type="checkbox" x-model="hook.enabled" class="sr-only peer" title="Enable hook">
+                                            <input type="checkbox" x-model="hook.enabled" class="sr-only peer" title="Enable hook" :aria-label="'Enable hook ' + (hook.name || hook.id)">
                                             <div class="w-9 h-5 bg-gray-200 peer-focus:ring-2 peer-focus:ring-blue-300 rounded-full peer dark:bg-gray-600 peer-checked:after:translate-x-full peer-checked:after:border-white after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-white after:border after:rounded-full after:h-4 after:w-4 after:transition-all peer-checked:bg-primary"></div>
                                         </label>
-                                        <input type="text" x-model="hook.name" placeholder="Hook name"
+                                        <input aria-label="Hook name" type="text" x-model="hook.name" placeholder="Hook name" :readonly="saving"
                                                class="flex-1 text-sm border border-border bg-input text-foreground rounded px-3 py-1.5 focus:ring-2 focus:ring-primary focus:border-primary">
                                     </div>
                                     <div class="flex items-center gap-2 ml-3">
-                                        <button type="button" @click="testHook(hook)" class="text-xs px-2 py-1 bg-info-surface text-info-fg rounded hover:bg-blue-200 dark:hover:bg-blue-900/50 transition" title="Test hook">
-                                            <i class="fas fa-play mr-1"></i>Test
+                                        <button type="button" @click="testHook(hook)" :disabled="!isSaved(hook)" class="text-xs px-2 py-1 bg-info-surface text-info-fg rounded hover:bg-blue-200 dark:hover:bg-blue-900/50 transition disabled:opacity-50 disabled:cursor-not-allowed" title="Test hook">
+                                            <i aria-hidden="true" class="fas fa-play mr-1"></i>Test
                                         </button>
                                         <button type="button" @click="config.global_hooks.splice(idx, 1)" class="inline-flex items-center justify-center p-2 rounded text-red-400 hover:text-red-600 hover:bg-hover transition" title="Remove hook" aria-label="Remove hook">
-                                            <i class="fas fa-trash-alt"></i>
+                                            <i aria-hidden="true" class="fas fa-trash-alt"></i>
                                         </button>
                                     </div>
                                 </div>
-                                <textarea x-model="hook.command" placeholder="e.g. systemctl reload nginx" rows="2"
-                                          class="w-full text-sm font-mono border border-border bg-input text-foreground rounded px-3 py-2 focus:ring-2 focus:ring-primary focus:border-primary mb-2"></textarea>
+                                <p x-show="!isSaved(hook)" class="text-xs text-muted mb-2">Save the hook first: Test runs the hook as it is saved.</p>
+                                <textarea aria-label="Hook command" x-model="hook.command" :readonly="saving" placeholder="e.g. systemctl reload nginx" rows="2"
+                                          :aria-invalid="refusedField(hook, 'command') ? 'true' : null"
+                                          class="w-full text-sm font-mono border border-border bg-input text-foreground rounded px-3 py-2 focus:ring-2 focus:ring-primary focus:border-primary aria-[invalid=true]:border-red-500 aria-[invalid=true]:ring-1 aria-[invalid=true]:ring-red-500 mb-2"></textarea>
                                 <div class="flex items-center gap-4 text-xs">
                                     <label class="flex items-center gap-1 text-muted">
                                         <span>Timeout:</span>
-                                        <input type="number" x-model.number="hook.timeout" min="1" max="300"
+                                        <input type="number" x-model.number="hook.timeout" min="1" max="300" :readonly="saving"
                                                class="w-16 border border-border bg-input text-foreground rounded px-2 py-1 text-xs" title="Timeout in seconds">
                                         <span>s</span>
                                     </label>
@@ -135,17 +137,17 @@
                                         <div class="flex flex-wrap items-center gap-2 text-xs">
                                             <label class="flex items-center gap-1 text-muted">
                                                 <span>From</span>
-                                                <input type="time" x-model="hook.window.start" aria-label="Maintenance window start"
+                                                <input type="time" x-model="hook.window.start" aria-label="Maintenance window start" :readonly="saving"
                                                        class="border border-border bg-input text-foreground rounded px-2 py-1 text-xs">
                                             </label>
                                             <label class="flex items-center gap-1 text-muted">
                                                 <span>to</span>
-                                                <input type="time" x-model="hook.window.end" aria-label="Maintenance window end"
+                                                <input type="time" x-model="hook.window.end" aria-label="Maintenance window end" :readonly="saving"
                                                        class="border border-border bg-input text-foreground rounded px-2 py-1 text-xs">
                                             </label>
                                             <label class="flex items-center gap-1 text-muted">
                                                 <span>Timezone</span>
-                                                <input type="text" x-model="hook.window.timezone" placeholder="Europe/Rome"
+                                                <input type="text" x-model="hook.window.timezone" placeholder="Europe/Rome" :readonly="saving"
                                                        aria-label="Maintenance window timezone"
                                                        class="w-40 border border-border bg-input text-foreground rounded px-2 py-1 text-xs">
                                             </label>
@@ -172,31 +174,31 @@
                         </template>
                         <button type="button" @click="addGlobalHook()"
                                 class="w-full py-2 border-2 border-dashed text-muted border-border rounded-lg text-sm hover:border-primary hover:text-primary transition">
-                            <i class="fas fa-plus mr-1"></i>Add Global Hook
+                            <i aria-hidden="true" class="fas fa-plus mr-1"></i>Add Global Hook
                         </button>
                     </div>
                 </div>
 
                 <!-- Domain-Specific Hooks -->
-                <div class="border border-border rounded-lg overflow-hidden">
+                <div class="border border-border rounded-lg overflow-hidden" @click.capture="held($event)" @keydown.enter.capture="held($event)" :aria-busy="saving ? 'true' : 'false'">
                     <button type="button" @click="showDomain = !showDomain"
                             class="w-full flex items-center justify-between px-4 py-3 bg-gray-50 dark:bg-gray-700/30 hover:bg-gray-100 dark:hover:bg-gray-700/50 transition text-left">
                         <span class="font-medium text-foreground text-sm">
-                            <i class="fas fa-sitemap mr-2 text-purple-500"></i>Domain-Specific Hooks
-                            <span class="text-gray-400 font-normal ml-1" x-text="'(' + domainNames.length + ' domains)'"></span>
+                            <i aria-hidden="true" class="fas fa-sitemap mr-2 text-purple-500"></i>Domain-Specific Hooks
+                            <span class="text-muted font-normal ml-1" x-text="'(' + domainNames.length + ' domains)'"></span>
                         </span>
-                        <i class="fas text-gray-400" :class="showDomain ? 'fa-chevron-up' : 'fa-chevron-down'"></i>
+                        <i aria-hidden="true" class="fas text-gray-400" :class="showDomain ? 'fa-chevron-up' : 'fa-chevron-down'"></i>
                     </button>
                     <div x-show="showDomain" x-cloak class="p-4 space-y-3">
                         <p class="text-xs text-muted mb-2">These hooks only run for the specified domain.</p>
                         <template x-for="domain in domainNames" :key="domain">
                             <div class="border border-border rounded-lg p-3 mb-2">
                                 <div class="flex items-center justify-between mb-3">
-                                    <h4 class="font-medium text-sm text-foreground">
-                                        <i class="fas fa-globe text-gray-400 mr-1"></i><span x-text="domain"></span>
-                                    </h4>
+                                    <h3 class="font-medium text-sm text-foreground">
+                                        <i aria-hidden="true" class="fas fa-globe text-gray-400 mr-1"></i><span x-text="domain"></span>
+                                    </h3>
                                     <button type="button" @click="removeDomain(domain)" class="text-xs text-red-400 hover:text-red-600 transition" title="Remove domain">
-                                        <i class="fas fa-trash-alt mr-1"></i>Remove
+                                        <i aria-hidden="true" class="fas fa-trash-alt mr-1"></i>Remove
                                     </button>
                                 </div>
                                 <template x-for="(hook, idx) in config.domain_hooks[domain]" :key="hook.id">
@@ -204,27 +206,29 @@
                                         <div class="flex items-center justify-between mb-2">
                                             <div class="flex items-center gap-3 flex-1">
                                                 <label class="relative inline-flex items-center cursor-pointer">
-                                                    <input type="checkbox" x-model="hook.enabled" class="sr-only peer" title="Enable hook">
+                                                    <input type="checkbox" x-model="hook.enabled" class="sr-only peer" title="Enable hook" :aria-label="'Enable hook ' + (hook.name || hook.id)">
                                                     <div class="w-9 h-5 bg-gray-200 peer-focus:ring-2 peer-focus:ring-blue-300 rounded-full peer dark:bg-gray-600 peer-checked:after:translate-x-full peer-checked:after:border-white after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-white after:border after:rounded-full after:h-4 after:w-4 after:transition-all peer-checked:bg-primary"></div>
                                                 </label>
-                                                <input type="text" x-model="hook.name" placeholder="Hook name"
+                                                <input aria-label="Hook name" type="text" x-model="hook.name" placeholder="Hook name" :readonly="saving"
                                                        class="flex-1 text-sm border border-border bg-input text-foreground rounded px-3 py-1.5 focus:ring-2 focus:ring-primary focus:border-primary">
                                             </div>
                                             <div class="flex items-center gap-2 ml-3">
-                                                <button type="button" @click="testHook(hook)" class="text-xs px-2 py-1 bg-info-surface text-info-fg rounded hover:bg-blue-200 dark:hover:bg-blue-900/50 transition" title="Test hook">
-                                                    <i class="fas fa-play mr-1"></i>Test
+                                                <button type="button" @click="testHook(hook)" :disabled="!isSaved(hook)" class="text-xs px-2 py-1 bg-info-surface text-info-fg rounded hover:bg-blue-200 dark:hover:bg-blue-900/50 transition disabled:opacity-50 disabled:cursor-not-allowed" title="Test hook">
+                                                    <i aria-hidden="true" class="fas fa-play mr-1"></i>Test
                                                 </button>
                                                 <button type="button" @click="config.domain_hooks[domain].splice(idx, 1)" class="inline-flex items-center justify-center p-2 rounded text-red-400 hover:text-red-600 hover:bg-hover transition" title="Remove hook" aria-label="Remove hook">
-                                                    <i class="fas fa-trash-alt"></i>
+                                                    <i aria-hidden="true" class="fas fa-trash-alt"></i>
                                                 </button>
                                             </div>
                                         </div>
-                                        <textarea x-model="hook.command" placeholder="e.g. /opt/scripts/deploy.sh" rows="2"
-                                                  class="w-full text-sm font-mono border border-border bg-input text-foreground rounded px-3 py-2 focus:ring-2 focus:ring-primary focus:border-primary mb-2"></textarea>
+                                        <p x-show="!isSaved(hook)" class="text-xs text-muted mb-2">Save the hook first: Test runs the hook as it is saved.</p>
+                                        <textarea aria-label="Hook command" x-model="hook.command" :readonly="saving" placeholder="e.g. /opt/scripts/deploy.sh" rows="2"
+                                                  :aria-invalid="refusedField(hook, 'command') ? 'true' : null"
+                                                  class="w-full text-sm font-mono border border-border bg-input text-foreground rounded px-3 py-2 focus:ring-2 focus:ring-primary focus:border-primary aria-[invalid=true]:border-red-500 aria-[invalid=true]:ring-1 aria-[invalid=true]:ring-red-500 mb-2"></textarea>
                                         <div class="flex items-center gap-4 text-xs">
                                             <label class="flex items-center gap-1 text-muted">
                                                 <span>Timeout:</span>
-                                                <input type="number" x-model.number="hook.timeout" min="1" max="300"
+                                                <input type="number" x-model.number="hook.timeout" min="1" max="300" :readonly="saving"
                                                        class="w-16 border border-border bg-input text-foreground rounded px-2 py-1 text-xs" title="Timeout in seconds">
                                                 <span>s</span>
                                             </label>
@@ -261,17 +265,17 @@
                                                 <div class="flex flex-wrap items-center gap-2 text-xs">
                                                     <label class="flex items-center gap-1 text-muted">
                                                         <span>From</span>
-                                                        <input type="time" x-model="hook.window.start" aria-label="Maintenance window start"
+                                                        <input type="time" x-model="hook.window.start" aria-label="Maintenance window start" :readonly="saving"
                                                                class="border border-border bg-input text-foreground rounded px-2 py-1 text-xs">
                                                     </label>
                                                     <label class="flex items-center gap-1 text-muted">
                                                         <span>to</span>
-                                                        <input type="time" x-model="hook.window.end" aria-label="Maintenance window end"
+                                                        <input type="time" x-model="hook.window.end" aria-label="Maintenance window end" :readonly="saving"
                                                                class="border border-border bg-input text-foreground rounded px-2 py-1 text-xs">
                                                     </label>
                                                     <label class="flex items-center gap-1 text-muted">
                                                         <span>Timezone</span>
-                                                        <input type="text" x-model="hook.window.timezone" placeholder="Europe/Rome"
+                                                        <input type="text" x-model="hook.window.timezone" placeholder="Europe/Rome" :readonly="saving"
                                                                aria-label="Maintenance window timezone"
                                                                class="w-40 border border-border bg-input text-foreground rounded px-2 py-1 text-xs">
                                                     </label>
@@ -298,18 +302,18 @@
                                 </template>
                                 <button type="button" @click="addDomainHook(domain)"
                                         class="w-full py-1.5 border-2 border-dashed text-muted border-border rounded text-xs hover:border-primary hover:text-primary transition">
-                                    <i class="fas fa-plus mr-1"></i>Add Hook
+                                    <i aria-hidden="true" class="fas fa-plus mr-1"></i>Add Hook
                                 </button>
                             </div>
                         </template>
                         <!-- Add domain section -->
                         <div class="flex gap-2">
-                            <input type="text" x-model="newDomain" placeholder="example.com"
+                            <input aria-label="Domain to add hooks for" type="text" x-model="newDomain" placeholder="example.com" :readonly="saving"
                                    class="flex-1 text-sm border border-border bg-input text-foreground rounded px-3 py-2 focus:ring-2 focus:ring-primary focus:border-primary"
                                    @keydown.enter="addDomainSection()">
                             <button type="button" @click="addDomainSection()"
                                     class="px-4 py-2 bg-purple-100 dark:bg-purple-900/30 text-purple-700 dark:text-purple-300 rounded text-sm hover:bg-purple-200 dark:hover:bg-purple-900/50 transition">
-                                <i class="fas fa-plus mr-1"></i>Add Domain
+                                <i aria-hidden="true" class="fas fa-plus mr-1"></i>Add Domain
                             </button>
                         </div>
                     </div>
@@ -323,16 +327,18 @@
                     <button type="button" @click="open = !open" :aria-expanded="open"
                             class="w-full flex items-center justify-between px-4 py-3 bg-gray-50 dark:bg-gray-700/30 hover:bg-gray-100 dark:hover:bg-gray-700/50 transition text-left">
                         <span class="font-medium text-foreground text-sm">
-                            <i class="fas fa-paper-plane mr-2 text-green-500"></i>Deploy Targets
-                            <span class="text-gray-400 font-normal ml-1" x-text="'(' + targets.length + ')'"></span>
+                            <i aria-hidden="true" class="fas fa-paper-plane mr-2 text-green-500"></i>Deploy Targets
+                            <span class="text-muted font-normal ml-1" x-text="'(' + targets.length + ')'"></span>
                         </span>
-                        <i class="fas text-gray-400" :class="open ? 'fa-chevron-up' : 'fa-chevron-down'"></i>
+                        <i aria-hidden="true" class="fas text-gray-400" :class="open ? 'fa-chevron-up' : 'fa-chevron-down'"></i>
                     </button>
                     <div x-show="open" x-cloak class="p-4 space-y-3">
                         <p class="text-xs text-muted">
                             A target hands the certificate to a service after issuance or renewal. A <strong>webhook target</strong>
                             sends it to an HTTPS endpoint you name, and sends the private key too <em>only</em> if you put a key
                             variable in the payload and confirm the destination. Each confirmation is in the audit log.
+                            The switch on a target <span class="font-medium text-label">applies immediately</span>; an edited
+                            target is saved by its own Save target, not by Save Deploy Settings.
                             The threat model and every field are in
                             <a href="https://github.com/fabriziosalmi/certmate/blob/main/docs/deploy-hooks.md#webhook-target-deliver-the-certificate-and-optionally-the-key"
                                target="_blank" rel="noopener" class="text-primary underline">docs/deploy-hooks.md</a>.
@@ -368,18 +374,18 @@
                                 </div>
                                 <template x-if="isWebhook(target)">
                                     <div class="flex items-center gap-2 shrink-0">
-                                        <label class="relative inline-flex items-center cursor-pointer">
-                                            <input type="checkbox" :checked="target.enabled" @change="toggleEnabled(target)" class="sr-only peer"
+                                        <label class="relative inline-flex items-center cursor-pointer" data-applies-now>
+                                            <input type="checkbox" :checked="target.enabled" @change="toggleEnabled(target, $event)" class="sr-only peer"
                                                    :aria-label="'Enable target ' + (target.name || target.id)">
                                             <div class="w-9 h-5 bg-gray-200 peer-focus:ring-2 peer-focus:ring-blue-300 rounded-full peer dark:bg-gray-600 peer-checked:after:translate-x-full peer-checked:after:border-white after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-white after:border after:rounded-full after:h-4 after:w-4 after:transition-all peer-checked:bg-primary"></div>
                                         </label>
                                         <button type="button" @click="edit(target)" class="text-xs px-2 py-1 bg-info-surface text-info-fg rounded hover:bg-blue-200 dark:hover:bg-blue-900/50 transition"
                                                 :aria-label="'Edit target ' + (target.name || target.id)">
-                                            <i class="fas fa-pen mr-1"></i>Edit
+                                            <i aria-hidden="true" class="fas fa-pen mr-1"></i>Edit
                                         </button>
                                         <button type="button" @click="remove(target)" class="inline-flex items-center justify-center p-2 rounded text-red-400 hover:text-red-600 hover:bg-hover transition"
                                                 :aria-label="'Delete target ' + (target.name || target.id)">
-                                            <i class="fas fa-trash-alt"></i>
+                                            <i aria-hidden="true" class="fas fa-trash-alt"></i>
                                         </button>
                                     </div>
                                 </template>
@@ -388,14 +394,14 @@
 
                         <button type="button" x-show="!draft" @click="startNew()"
                                 class="w-full py-1.5 border-2 border-dashed text-muted border-border rounded text-xs hover:border-primary hover:text-primary transition">
-                            <i class="fas fa-plus mr-1"></i>Add Webhook Target
+                            <i aria-hidden="true" class="fas fa-plus mr-1"></i>Add Webhook Target
                         </button>
 
                         <!-- The editor. x-if, not x-show: with no draft there is nothing to bind. -->
                         <template x-if="draft">
-                            <div class="rounded-lg border border-primary p-4 space-y-4" id="webhook-target-editor">
-                                <h4 class="text-sm font-semibold text-foreground"
-                                    x-text="draft.isNew ? 'New webhook target' : 'Edit webhook target'"></h4>
+                            <div class="rounded-lg border border-primary p-4 space-y-4" id="webhook-target-editor" data-unsaved-scope="deploy target">
+                                <h3 class="text-sm font-semibold text-foreground"
+                                    x-text="draft.isNew ? 'New webhook target' : 'Edit webhook target'"></h3>
 
                                 <div class="grid grid-cols-1 md:grid-cols-2 gap-3">
                                     <label class="block text-xs text-muted">Name
@@ -547,7 +553,7 @@
                                 <template x-if="needsConfirmation()">
                                     <div class="p-3 rounded-lg border border-danger-line bg-danger-surface space-y-2" id="key-delivery-confirmation"
                                          role="group" aria-labelledby="key-delivery-title">
-                                        <p id="key-delivery-title" class="text-sm font-medium text-danger-strong"><i class="fas fa-key mr-1"></i>This target sends the private key</p>
+                                        <p id="key-delivery-title" class="text-sm font-medium text-danger-strong"><i aria-hidden="true" class="fas fa-key mr-1"></i>This target sends the private key</p>
                                         <p class="text-xs text-danger-fg">
                                             On every matching issuance, renewal or manual deploy, CertMate will send the <strong>private key</strong>
                                             of the domains listed above (<span x-text="draftKeyVariables().join(', ')"></span>) to
@@ -574,14 +580,14 @@
 
                                 <div class="flex flex-wrap items-center gap-2">
                                     <button type="button" @click="runPreview()" :disabled="previewing"
-                                            class="px-3 py-1.5 bg-info-surface text-info-fg rounded text-sm hover:bg-blue-200 dark:hover:bg-blue-900/50 transition disabled:opacity-50">
-                                        <i class="fas fa-eye mr-1"></i>Preview what would be sent
+                                            class="btn btn-secondary">
+                                        <i aria-hidden="true" class="fas fa-eye mr-1"></i>Preview what would be sent
                                     </button>
-                                    <button type="button" @click="save()" :disabled="!canSave()"
-                                            class="px-3 py-1.5 bg-primary text-white rounded text-sm hover:bg-secondary transition disabled:opacity-50 disabled:cursor-not-allowed">
-                                        <i class="fas fa-save mr-1"></i>Save target
+                                    <button type="button" @click="save()" :disabled="!canSave()" data-saves
+                                            class="btn btn-primary">
+                                        <i aria-hidden="true" class="fas fa-save mr-1"></i>Save target
                                     </button>
-                                    <button type="button" @click="cancel()" class="px-3 py-1.5 bg-surface-2 text-label rounded text-sm hover:bg-hover transition">Cancel</button>
+                                    <button type="button" @click="cancel()" data-discards class="btn btn-secondary">Cancel</button>
                                 </div>
 
                                 <p x-show="previewError" x-text="previewError" role="alert" class="text-xs text-danger-fg" id="webhook-target-preview-error"></p>
@@ -623,13 +629,13 @@
                     <button type="button" @click="toggleHistory()"
                             class="w-full flex items-center justify-between px-4 py-3 bg-gray-50 dark:bg-gray-700/30 hover:bg-gray-100 dark:hover:bg-gray-700/50 transition text-left">
                         <span class="font-medium text-foreground text-sm">
-                            <i class="fas fa-history mr-2 text-gray-500"></i>Recent Executions
+                            <i aria-hidden="true" class="fas fa-history mr-2 text-gray-500"></i>Recent Executions
                         </span>
-                        <i class="fas text-gray-400" :class="showHistory ? 'fa-chevron-up' : 'fa-chevron-down'"></i>
+                        <i aria-hidden="true" class="fas text-gray-400" :class="showHistory ? 'fa-chevron-up' : 'fa-chevron-down'"></i>
                     </button>
                     <div x-show="showHistory" x-cloak class="p-4">
                         <div x-show="history.length === 0" class="text-center text-sm text-muted py-4">
-                            <i class="fas fa-inbox mr-1"></i>No executions yet
+                            <i aria-hidden="true" class="fas fa-inbox mr-1"></i>No executions yet
                         </div>
                         <div x-show="history.length > 0" class="max-h-64 overflow-y-auto">
                             <table class="w-full text-xs">
@@ -689,9 +695,13 @@
 
             <!-- Save button -->
             <div class="mt-6 flex justify-end">
-                <button type="button" @click="saveConfig()"
-                        class="bg-primary text-white px-6 py-2 rounded-md hover:bg-secondary transition text-sm">
-                    <i class="fas fa-save mr-2"></i>Save Deploy Settings
+                {# While the save is on its way the hook fields take no edits (the
+                   save reads them back) and the button keeps focus. "Saving…"
+                   beside it and aria-busy come from settings-unsaved.js, as on
+                   every other section. #}
+                <button type="button" @click="saveConfig()" data-saves id="deploy-hooks-save"
+                        class="btn btn-primary">
+                    <i class="fas mr-2" :class="saving ? 'fa-spinner fa-spin' : 'fa-save'" aria-hidden="true"></i>Save Deploy Settings
                 </button>
             </div>
 
@@ -716,7 +726,7 @@
                             <div class="min-w-0">
                                 <div class="text-[10px] uppercase tracking-wide text-muted">Hook</div>
                                 <div class="text-foreground truncate" x-text="selectedExecution.hook_name || '(unnamed)'" :title="selectedExecution.hook_name || ''"></div>
-                                <div class="text-[10px] text-gray-400 dark:text-gray-500 font-mono truncate" x-text="selectedExecution.hook_id || ''" :title="selectedExecution.hook_id || ''"></div>
+                                <div class="text-[10px] text-muted font-mono truncate" x-text="selectedExecution.hook_id || ''" :title="selectedExecution.hook_id || ''"></div>
                             </div>
                             <div class="min-w-0">
                                 <div class="text-[10px] uppercase tracking-wide text-muted">Domain</div>
@@ -774,7 +784,7 @@
                                  x-text="selectedExecution.stderr || '(no output)'"></pre>
                         </div>
 
-                        <div class="text-[10px] text-gray-400 dark:text-gray-500 italic">
+                        <div class="text-[10px] text-muted italic">
                             stdout / stderr are captured at execution time and truncated to 4096 chars per stream.
                         </div>
                     </div>

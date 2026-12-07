@@ -323,10 +323,21 @@ def instance(tmp_path, monkeypatch):
     certs.shell_executor = shell
     client = app.test_client()
     headers = {'Authorization': f'Bearer {token}'}
+
+    def post(data):
+        answer = client.post('/api/certificates/import', json=data, headers=headers)
+        # The import announces certificate_created, and its listeners run on
+        # the event bus's threads after the answer: the inventory reads the
+        # new certificate's metadata then. Wait for them, so a test that
+        # replaces a manager method afterwards sees only what it calls itself
+        # (a metadata read landed inside such a window on CI).
+        managers['events']._work.join()
+        return answer
+
     return SimpleNamespace(
         app=app, managers=managers, certs=certs, shell=shell,
         client=client, headers=headers, directory=tmp_path / 'certificates' / DOMAIN,
-        post=lambda data: client.post('/api/certificates/import', json=data, headers=headers))
+        post=post)
 
 
 def import_payload(bundle, **options):
@@ -782,7 +793,10 @@ def test_first_renewal_uses_selected_source_and_then_normal_certbot_renew(instan
         assert (instance.directory / 'cert.pem').read_bytes() == original
         assert command[1] == 'certonly'
         assert command[command.index('--server') + 1] == 'https://acme.sectigo.com/v2/OV'
-        assert '--eab-kid' in command
+        # The account's EAB pair, in the -c file certbot reads (#1461).
+        with open(command[command.index('-c') + 1], encoding='utf-8') as handle:
+            assert handle.read().startswith('eab-kid = ')
+        assert '--eab-kid' not in command
         assert DOMAIN in command and SAN in command
         assert '--dns-cloudflare' not in command
         live = lineage_live_dir(instance.directory, DOMAIN)
@@ -1039,3 +1053,31 @@ def test_preview_does_not_validate_mismatched_or_incomplete_bundle(instance, inv
     assert 'PRIVATE KEY' not in response.get_data(as_text=True)
     assert not instance.directory.exists()
     instance.shell.run.assert_not_called()
+
+
+def test_the_preview_of_an_external_bundle_asks_only_what_its_import_asks(instance):
+    # #1538: a P-521 key is accepted for an external certificate, which
+    # CertMate never renews, and refused for one CertMate would renew.
+    data = make_bundle(names=('ext.example.com',), key=ec.generate_private_key(ec.SECP521R1()))
+    url = '/api/web/certificates/import/preview'
+    preview = instance.client.post(url, json={**data, 'external': True}, headers=instance.headers)
+    assert preview.status_code == 200, preview.get_json()
+    assert preview.get_json()['validated'] is True
+    assert instance.client.post(url, json=data, headers=instance.headers).status_code == 400
+    assert instance.post({**data, 'external': True}).status_code == 201
+    instance.shell.run.assert_not_called()
+
+
+def test_the_external_preview_and_the_external_import_refuse_a_name_with_the_same_words(instance):
+    data = make_bundle(names=('intranet',))
+    preview = instance.client.post('/api/web/certificates/import/preview',
+                                   json={**data, 'external': True}, headers=instance.headers)
+    imported = instance.post({**data, 'external': True})
+    assert preview.status_code == imported.status_code == 400
+    assert preview.get_json()['error'] == imported.get_json()['error']
+
+
+def test_the_preview_refuses_an_external_flag_that_is_not_a_boolean(instance, bundle):
+    response = instance.client.post('/api/web/certificates/import/preview',
+                                    json={**bundle, 'external': 'true'}, headers=instance.headers)
+    assert response.status_code == 400
